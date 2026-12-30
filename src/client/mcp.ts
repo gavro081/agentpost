@@ -2,7 +2,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import type { Member, SendResult, SharedName, Thread, ThreadSummary } from "../shared/api.ts";
+import type { Features, Member, SendResult, SharedName, Thread, ThreadSummary } from "../shared/api.ts";
 import { callDaemon, ensureDaemon } from "./local.ts";
 import type { FetchResult } from "./exchange.ts";
 import { ON_ARRIVAL, describeSimilar, describeThread } from "./prompts.ts";
@@ -16,6 +16,9 @@ export async function serveMcp() {
     if (!run) await ensureDaemon();
     return callDaemon<T>(method, { cwd, ...(run && { run }), ...params });
   };
+  // Tools of features that are off are not loaded, which also saves tokens. If the project cannot be
+  // reached now, everything loads and the hub refuses what is off.
+  const features = run ? undefined : await call<Features | undefined>("features").catch(() => undefined);
   const reply = (text: string) => ({ content: [{ type: "text" as const, text }] });
 
   const files = z.array(z.string()).max(10).optional().describe("Paths of files to send along. For files that are not in git.");
@@ -77,7 +80,7 @@ export async function serveMcp() {
     return reply(found.length ? found.map(describeThread).join("\n\n") : "Nothing found.");
   });
 
-  if (!run)
+  if (!run && features?.files !== false)
     server.registerTool("get_file", {
       description:
         "Get a file that is not in git, such as a local config, from a teammate's machine. Without `path` it lists the files teammates share. " +

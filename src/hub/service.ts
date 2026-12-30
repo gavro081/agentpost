@@ -2,18 +2,20 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { z } from "zod";
 import type {
-  Activity, Availability, FileRequestBody, FileUpdateBody, HubEvent, Me, Member, Message, MoveBody, Profile, SendBody, SendResult, SharedName,
-  SharedNamesBody, Thread, ThreadSummary, Transfer,
+  Activity, Availability, Features, FileRequestBody, FileUpdateBody, HubEvent, Me, Member, Message, MoveBody, Profile, SendBody, SendResult, SharedName,
+  SharedNamesBody, Thread, ThreadSummary, Transfer, Usage, UsageRow,
 } from "../shared/api.ts";
 import {
   LIMITS, RuleError, applyMove, blocksDuplicate, closeByHuman, duplicateKey, expire, keywords, newBudget, openThread, reopenByHuman,
   type Budget, type Move, type Side, type ThreadState,
 } from "../shared/rules.ts";
-import { HubError, hash } from "./admin.ts";
+import { HubError, hash, secret } from "./admin.ts";
 import type { Row, Store } from "./store.ts";
 
 const CLAIM_MS = 5 * 60 * 1000;
 const EVENT_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+export const WEB_SESSION_MS = 12 * 60 * 60 * 1000;
 const FILE_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
 /** Uncollected files one person may have on the hub. */
 const FILE_QUOTA = 500 * 1024 * 1024;
@@ -52,9 +54,92 @@ export class Hub {
       device: c.deviceName,
       availability: this.store.one("SELECT availability FROM accounts WHERE id = ?", c.account)!.availability,
       projects: this.store.all(
-        "SELECT p.name, m.role FROM memberships m JOIN projects p ON p.id = m.project WHERE m.account = ? ORDER BY p.name", c.account) as Me["projects"],
+        "SELECT p.name, m.role, p.features FROM memberships m JOIN projects p ON p.id = m.project WHERE m.account = ? ORDER BY p.name", c.account)
+        .map((p) => ({ name: p.name, role: p.role, features: JSON.parse(p.features) })),
     };
   }
+
+  // ---- project admins ----
+
+  setFeatures(c: Caller, project: string, features: Features) {
+    this.store.run("UPDATE projects SET features = ? WHERE id = ?", JSON.stringify(features), this.adminOf(c, project));
+  }
+  setMember(c: Caller, project: string, name: string, role: Member["role"]) {
+    const projectId = this.adminOf(c, project);
+    this.store.transaction(() => {
+      const account = this.store.one("SELECT id FROM accounts WHERE name = ?", name);
+      if (!account) throw new HubError(404, "no-account", `There is no account called "${name}". A server admin can create it.`);
+      this.store.run(
+        "INSERT INTO memberships (project, account, role) VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET role = excluded.role", projectId, account.id, role);
+      this.keepAnAdmin(projectId);
+    });
+  }
+  removeMember(c: Caller, project: string, name: string) {
+    const projectId = this.adminOf(c, project);
+    this.store.transaction(() => {
+      this.store.run("DELETE FROM memberships WHERE project = ? AND account = (SELECT id FROM accounts WHERE name = ?)", projectId, name);
+      this.keepAnAdmin(projectId);
+    });
+  }
+  private keepAnAdmin(project: number) {
+    if (!this.store.one("SELECT 1 FROM memberships WHERE project = ? AND role = 'admin'", project))
+      throw new HubError(409, "last-admin", "A project needs at least one admin.");
+  }
+  private adminOf(c: Caller, project: string): number {
+    const id = this.projectId(c, project);
+    if (!this.store.one("SELECT 1 FROM memberships WHERE project = ? AND account = ? AND role = 'admin'", id, c.account))
+      throw new HubError(403, "not-admin", "Only an admin of this project can do that.");
+    return id;
+  }
+  private needFeature(project: number, feature: keyof Features) {
+    if (!(JSON.parse(this.store.one("SELECT features FROM projects WHERE id = ?", project)!.features) as Features)[feature])
+      throw new HubError(409, "feature-off", "This is switched off in this project.");
+  }
+
+  // ---- the web page ----
+
+  /** A one-time code for a link, which the page exchanges for a session. */
+  webCode(c: Caller): string {
+    const code = secret("web");
+    this.store.run("DELETE FROM web_access WHERE expires < ?", this.now());
+    this.store.run("INSERT INTO web_access VALUES (?, ?, 'code', ?)", hash(code), c.account, this.now() + 5 * 60 * 1000);
+    return code;
+  }
+  webSession(code: string): string {
+    return this.store.transaction(() => {
+      const row = this.store.one("SELECT account FROM web_access WHERE hash = ? AND kind = 'code' AND expires > ?", hash(code), this.now());
+      if (!row) throw new HubError(401, "bad-link", "This link was already used or is too old. Run `agentpost web` again.");
+      const session = secret("session");
+      this.store.run("UPDATE web_access SET hash = ?, kind = 'session', expires = ? WHERE hash = ?", hash(session), this.now() + WEB_SESSION_MS, hash(code));
+      return session;
+    });
+  }
+  webCaller(session: string): Caller | undefined {
+    const row = this.store.one(
+      "SELECT a.id, a.name FROM web_access w JOIN accounts a ON a.id = w.account WHERE w.hash = ? AND w.kind = 'session' AND w.expires > ?", hash(session), this.now());
+    return row && { account: row.id, accountName: row.name, device: 0, deviceName: "web page" };
+  }
+  endWebSession(session: string) {
+    this.store.run("DELETE FROM web_access WHERE hash = ?", hash(session));
+  }
+
+  // ---- usage ----
+
+  addUsage(c: Caller, thread: string, u: Usage) {
+    const { row, side } = this.participant(c, thread);
+    this.store.run(
+      `INSERT INTO usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET
+       runs = runs + excluded.runs, input = input + excluded.input, cached = cached + excluded.cached, output = output + excluded.output`,
+      row.project, c.account, side === "sender" ? row.receiver : row.sender, u.model, Math.floor(this.now() / DAY_MS), u.runs, u.input, u.cached, u.output);
+  }
+  usage(c: Caller, project: string, days: number): UsageRow[] {
+    return this.store.all(
+      `SELECT o.name AS owner, s.name AS sender, u.model, sum(u.runs) AS runs, sum(u.input) AS input, sum(u.cached) AS cached, sum(u.output) AS output
+       FROM usage u JOIN accounts o ON o.id = u.owner JOIN accounts s ON s.id = u.sender WHERE u.project = ? AND u.day > ?
+       GROUP BY u.owner, u.sender, u.model ORDER BY input + output DESC`,
+      this.projectId(c, project), Math.floor(this.now() / DAY_MS) - days) as unknown as UsageRow[];
+  }
+
   setAvailability(c: Caller, availability: Availability) {
     this.store.run("UPDATE accounts SET availability = ? WHERE id = ?", availability, c.account);
   }
@@ -246,6 +331,7 @@ export class Hub {
   requestFile(c: Caller, project: string, input: z.output<typeof FileRequestBody>): Transfer {
     return this.write((notify) => {
       const projectId = this.projectId(c, project);
+      this.needFeature(projectId, "files");
       const owner = this.member(c, project, projectId, input.from);
       if (owner === c.account) throw new HubError(400, "self", "That is your own file.");
       const same = this.store.one(
@@ -265,6 +351,7 @@ export class Hub {
   upload(c: Caller, project: string, name: string, data: Buffer): Transfer {
     return this.write(() => {
       const id = randomUUID();
+      this.needFeature(this.projectId(c, project), "files");
       this.store.run(
         "INSERT INTO transfers (id, project, owner, path, state, created, updated) VALUES (?, ?, ?, ?, 'ready', ?, ?)",
         id, this.projectId(c, project), c.account, name, this.now(), this.now());
@@ -276,6 +363,7 @@ export class Hub {
   sendFile(c: Caller, id: string, data: Buffer): Transfer {
     return this.write((notify) => {
       this.requested(c, id);
+      this.needFeature(this.transferRow(c, id).project, "files");
       this.saveContent(c, id, data);
       notify("file", id);
       return this.transfer(c, id);

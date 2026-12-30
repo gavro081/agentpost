@@ -15,7 +15,7 @@ import type { Notify } from "./notify.ts";
 import { JUDGE_SYSTEM, answerPrompt, continuePrompt, describeReceived, describeThread, judgePrompt, systemPrompt } from "./prompts.ts";
 import { duplicateKey, isSimilar, keywords } from "../shared/rules.ts";
 import { findSecret, looksSecretPath } from "./secrets.ts";
-import type { Approval, State } from "./state.ts";
+import type { Approval, State, Usage } from "./state.ts";
 import { closeWorkspace, openWorkspace, type Workspace } from "./workspace.ts";
 
 const CHECK_MS = 60_000;
@@ -128,7 +128,7 @@ export class Daemon {
       for (const a of this.o.state.pending()) if (isThread(a)) await this.check(a.thread);
       await this.files.checkAll();
       for (const p of me.projects) await this.publishProfile(p.name);
-      await this.files.publish(me.projects.map((p) => p.name));
+      await this.files.publish(me.projects.filter((p) => p.features.files).map((p) => p.name));
     } catch (e) {
       if (!this.stopping.signal.aborted) this.o.log(`check: ${(e as Error).message}`);
     }
@@ -333,6 +333,7 @@ export class Daemon {
         this.runs.delete(run);
       });
     this.o.state.endRun(record, result.outcome, (this.o.now() - started) / 1000, result.usage);
+    this.shareUsage(id, responder.model, afterApproval ? 0 : 1, result.usage);
     this.o.log(`responder for ${short(id)}: ${result.outcome}${result.outcome === "error" ? ` (${result.detail.slice(0, 300)})` : ""}`);
     if (cancelled.aborted) return this.finishWorkspace(t, folder);
     // After a limit the same turn is tried again later, so it does not count as handled.
@@ -366,6 +367,12 @@ export class Daemon {
     const words = new Set(keywords(t.text));
     const score = (n: { question: string; answer: string }) => new Set(keywords(`${n.question} ${n.answer}`)).intersection(words).size;
     return this.o.state.notes(t.project).map((n) => ({ ...n, score: score(n) })).filter((n) => n.score > 0).sort((a, b) => b.score - a.score).slice(0, 5);
+  }
+
+  /** Counts for the project's overview. Losing one does no harm. */
+  private shareUsage(thread: string, model: string, runs: number, u: Usage) {
+    const { input, cached, output } = u;
+    void this.o.hub.addUsage(thread, { model, runs, input, cached, output }).catch(() => {});
   }
 
   private finishWorkspace(t: Thread, folder: string) {
@@ -475,6 +482,7 @@ export class Daemon {
       // Counted for the usage overview, but not as a responder run.
       const record = this.o.state.startRun({ thread: t.id, sender: t.from, project: t.project, model: promptModel, resumed: true }, started);
       this.o.state.endRun(record, "judge", (this.o.now() - started) / 1000, usage);
+      this.shareUsage(t.id, promptModel, 0, usage);
       this.o.log(`approval prompt: ${run ? "run" : "ask"}: ${describeCall(p).slice(0, 200)}`);
       return run;
     } catch (e) {
@@ -562,6 +570,8 @@ export class Daemon {
       case "respond": return this.move(p);
       case "inbox": return this.inbox(p.cwd);
       case "search": return this.o.hub.search(await this.projectFor(p.cwd), p.text);
+      case "web": return `${this.o.hub.base}/#login=${await this.o.hub.webCode()}`;
+      case "features": return this.features(p.cwd);
       case "usage": return this.o.state.usageSince(this.o.now() - p.days * 24 * 3600 * 1000);
       case "remember": return this.remember(p.id);
       case "notes": return this.o.state.notes();
@@ -593,6 +603,11 @@ export class Daemon {
     throw new Error(
       projects.length === 0 ? "You are not in any project yet. Ask an admin to add you."
         : `This folder belongs to no project. Add a .agentpost.toml with: project = "${projects[0]!.name}"  (yours: ${projects.map((x) => x.name).join(", ")})`);
+  }
+
+  private async features(cwd: string) {
+    const project = await this.projectFor(cwd);
+    return (await this.o.hub.me()).projects.find((p) => p.name.toLowerCase() === project.toLowerCase())?.features;
   }
 
   /** Ids can be shortened, as in git. */

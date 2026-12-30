@@ -73,8 +73,18 @@ INSERT INTO answers SELECT t.id, t.project,
   FROM threads t WHERE t.is_open = 0 AND t.action IS NULL AND EXISTS (SELECT 1 FROM messages WHERE thread = t.id AND move = 'answer');
 `;
 
+const WEB = `
+ALTER TABLE projects ADD COLUMN features TEXT NOT NULL DEFAULT '{"files":true,"board":true}';
+CREATE TABLE web_access (hash TEXT PRIMARY KEY, account INTEGER NOT NULL REFERENCES accounts, kind TEXT NOT NULL, expires INTEGER NOT NULL);
+CREATE TABLE usage (
+  project INTEGER NOT NULL REFERENCES projects, owner INTEGER NOT NULL REFERENCES accounts, sender INTEGER NOT NULL REFERENCES accounts,
+  model TEXT NOT NULL, day INTEGER NOT NULL, runs INTEGER NOT NULL, input INTEGER NOT NULL, cached INTEGER NOT NULL, output INTEGER NOT NULL,
+  PRIMARY KEY (project, owner, sender, model, day)
+);
+`;
+
 /** Each entry moves the database one version forward. Never edit an entry that has been released. */
-const MIGRATIONS = [SCHEMA, FILES, PROFILES, ANSWERS];
+const MIGRATIONS = [SCHEMA, FILES, PROFILES, ANSWERS, WEB];
 
 export type Row = Record<string, any>;
 

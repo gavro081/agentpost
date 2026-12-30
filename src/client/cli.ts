@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { spawn } from "node:child_process";
 import { hostname } from "node:os";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
@@ -34,6 +35,7 @@ Day to day
   close <id> | reopen <id>            end or restart a conversation
   remember <id> | notes [--remove <n>]   answers of yours that your agent may reuse
   usage [days]                        responder runs and tokens, 30 days by default
+  web                                 open the web page of your hub
   files                               what teammates can get from you, and what they got
   get <person> <path>                 get a file from a teammate
 
@@ -197,6 +199,12 @@ Any other agent that supports MCP: add a server that runs
       console.log(`Last ${days} days\n${"for".padEnd(16)}${"model".padEnd(20)}${"runs".padStart(6)}${"input".padStart(12)}${"from cache".padStart(12)}${"output".padStart(12)}`);
       for (const x of rows) console.log(`${x.sender.slice(0, 15).padEnd(16)}${x.model.slice(0, 19).padEnd(20)}${String(x.runs).padStart(6)}${n(x.input)}${n(x.cached)}${n(x.output)}`);
       return;
+    }
+    case "web": {
+      const url = await rpc<string>("web");
+      const opener = process.platform === "darwin" ? "open" : "xdg-open";
+      spawn(opener, [url], { stdio: "ignore", detached: true }).on("error", () => {}).unref();
+      return console.log(`Opening the web page. If no browser opens, use this link once within 5 minutes:\n${url}`);
     }
     case "files": {
       const f = await rpc<{ project: string; folders: string[]; files: { path: string; decision: string; reason: string }[]; given: { receiver: string; name: string; at: number }[] }>(

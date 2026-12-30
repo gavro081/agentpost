@@ -1,12 +1,13 @@
 import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import { z } from "zod";
 import {
-  ActivityBody, AvailabilityBody, FileRequestBody, FileUpdateBody, LoginBody, MoveBody, ProfileBody, SendBody, SharedNamesBody, UploadQuery,
+  ActivityBody, AvailabilityBody, FeaturesBody, FileRequestBody, FileUpdateBody, LoginBody, MoveBody, ProfileBody, SendBody, SharedNamesBody, UploadQuery, UsageBody,
 } from "../shared/api.ts";
 import { RuleError } from "../shared/rules.ts";
 import { Admin, HubError } from "./admin.ts";
-import { Hub, type Caller } from "./service.ts";
+import { Hub, WEB_SESSION_MS, type Caller } from "./service.ts";
 import type { Store } from "./store.ts";
+import { servePage } from "./page.ts";
 
 const HEARTBEAT_MS = 20_000;
 const SWEEP_MS = 60_000;
@@ -84,6 +85,12 @@ export function buildServer(store: Store, now: () => number = Date.now): Fastify
       return { ok: true };
     });
 
+    api.post("/web-code", (req) => ({ code: hub.webCode(req.caller) }));
+    api.post("/threads/:id/usage", (req) => {
+      hub.addUsage(req.caller, id(req), UsageBody.parse(req.body));
+      return { ok: true };
+    });
+
     api.put("/projects/:project/files", { bodyLimit: 2 * 1024 * 1024 }, (req) => {
       hub.publishNames(req.caller, project(req), SharedNamesBody.parse(req.body));
       return { ok: true };
@@ -136,6 +143,56 @@ export function buildServer(store: Store, now: () => number = Date.now): Fastify
       flush();
     });
   });
+
+  // What the web page may do: read, step in as a person, and manage a project. It is no client, so it
+  // cannot claim threads, speak for an agent or touch files.
+  const COOKIE = "agentpost_session";
+  const session = (req: FastifyRequest) => new RegExp(`(?:^|; )${COOKIE}=([\\w-]+)`).exec(req.headers.cookie ?? "")?.[1] ?? "";
+  const cookie = (req: FastifyRequest, value: string, seconds: number) =>
+    `${COOKIE}=${value}; Path=/web; HttpOnly; SameSite=Strict; Max-Age=${seconds}${
+      req.headers["x-forwarded-proto"] === "https" ? "; Secure" : ""}`;
+  const days = z.object({ days: z.coerce.number().int().min(1).max(366).default(30) });
+
+  app.register(async (web) => {
+    web.addHook("onRequest", async (req) => {
+      // Another site cannot add this header, so it cannot act through someone's session.
+      if (req.method !== "GET" && req.headers["x-agentpost"] !== "web") throw new HubError(403, "forbidden", "Not from the agentpost page.");
+      if (req.routeOptions.url === "/web/session" && req.method === "POST") return;
+      const caller = hub.webCaller(session(req));
+      if (!caller) throw new HubError(401, "unauthorized", "Not signed in.");
+      req.caller = caller;
+    });
+    web.post("/session", (req, reply) => {
+      const value = hub.webSession(z.strictObject({ code: z.string().max(200) }).parse(req.body).code);
+      return reply.header("set-cookie", cookie(req, value, WEB_SESSION_MS / 1000)).send({ ok: true });
+    });
+    web.delete("/session", (req, reply) => {
+      hub.endWebSession(session(req));
+      return reply.header("set-cookie", cookie(req, "", 0)).send({ ok: true });
+    });
+    web.get("/me", (req) => hub.me(req.caller));
+    web.get("/projects/:project/members", (req) => hub.members(req.caller, project(req)));
+    web.get("/projects/:project/threads", (req) => hub.threads(req.caller, project(req), false));
+    web.get("/projects/:project/usage", (req) => hub.usage(req.caller, project(req), days.parse(req.query).days));
+    web.get("/threads/:id", (req) => hub.thread(req.caller, id(req)));
+    web.post("/threads/:id/moves", (req) => hub.move(req.caller, id(req), { ...MoveBody.parse(req.body), by: "human", files: [] }));
+    web.post("/threads/:id/close", (req) => hub.close(req.caller, id(req)));
+    web.post("/threads/:id/reopen", (req) => hub.reopen(req.caller, id(req)));
+    const member = (req: FastifyRequest) => (req.params as { name: string }).name;
+    web.put("/projects/:project/members/:name", (req) => {
+      hub.setMember(req.caller, project(req), member(req), z.strictObject({ role: z.enum(["admin", "member"]) }).parse(req.body).role);
+      return { ok: true };
+    });
+    web.delete("/projects/:project/members/:name", (req) => {
+      hub.removeMember(req.caller, project(req), member(req));
+      return { ok: true };
+    });
+    web.put("/projects/:project/features", (req) => {
+      hub.setFeatures(req.caller, project(req), FeaturesBody.parse(req.body));
+      return { ok: true };
+    });
+  }, { prefix: "/web" });
+  servePage(app);
 
   const sweep = setInterval(() => hub.expireDue(), SWEEP_MS);
   app.addHook("preClose", async () => {
