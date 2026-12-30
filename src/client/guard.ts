@@ -14,6 +14,8 @@ export interface GuardRules {
   folder: string;
   /** Files outside it that belong to the task, such as attachments. */
   readable?: readonly string[];
+  /** Where the agent itself saved output of this run that was too long to show. */
+  output?: string;
   /** A separate worktree, in which files may be changed. */
   workspace?: string;
   allow: readonly string[];
@@ -58,6 +60,9 @@ function judgeRead(tool: string, input: Record<string, unknown>, rules: GuardRul
   const target = targetOf(input[key], rules.folder);
   if (tool === "Read" && rules.readable?.some((f) => realPath(f) === target)) return allow("attached to this thread", { ...input, [key]: target });
   if (looksSecretPath(target)) return ask("this file looks like it contains secrets");
+  // It has already been allowed to see this. The folders next to it belong to other sessions.
+  if (tool !== "Glob" && rules.output && target !== realPath(rules.output) && inside(realPath(rules.output), target))
+    return allow("output of this run", { ...input, [key]: target });
   if (![rules.folder, rules.workspace].some((f) => f && inside(realPath(f), target))) return ask("outside the project folder");
   // The address of a remote can contain a password.
   if (tool !== "Glob" && inGit(relative(realPath(rules.folder), target))) return ask("reads git's own files");
@@ -113,7 +118,7 @@ function judgeCommand(command: string, rules: GuardRules): Verdict {
     return FILE_COMMANDS.has(first) ? USE_FILE_TOOLS : ask("contains shell syntax that cannot be checked");
   }
   if (parts.some((p) => rules.ask.some((r) => mentions(r, p)))) return ask("on your always-ask list");
-  const git = parts.map((p) => readOnlyGit(p, rules.folder));
+  const git = parts.map((p) => harmless(p, rules.folder));
   if (parts.some((p) => p.some(looksSecretPath))) return ask("touches a file that looks like it contains secrets");
   if (parts.every((p, i) => git[i] || rules.allow.some((r) => matches(r, p)))) {
     const rewritten = git.some((g, i) => g && g.join("\0") !== parts[i]!.join("\0") && !rules.allow.some((r) => matches(r, parts[i]!)));
@@ -177,6 +182,24 @@ function readOnlyGit(words: string[], folder: string): string[] | undefined {
   const commits = refs.map((r) => r.split(/(\.{2,3})/).map((x) => (/^[0-9a-f]{4,64}$/i.test(x) ? `${x}^{commit}` : x)).join(""));
   return ["git", sub, ...flags, ...commits, "--", ...(paths.length ? paths : ["."]), ...GIT_EXCLUSIONS];
 }
+
+/** Sizes of files in this folder. Options that follow links or read names from a file are left out. */
+function folderSize(words: string[], folder: string): string[] | undefined {
+  const [program, ...rest] = words;
+  if (program !== "du") return undefined;
+  let options = true;
+  for (let i = 0; i < rest.length; i++) {
+    const w = rest[i]!;
+    if (options && w === "--") options = false;
+    else if (options && w === "-d" && /^\d+$/.test(rest[i + 1] ?? "")) i++;
+    else if (options && w.startsWith("-")) {
+      if (!/^(-[shkmcax]+|-d\d+|--max-depth=\d+|--summarize|--human-readable|--total|--all)$/.test(w)) return undefined;
+    } else if (!inside(realPath(folder), realPath(resolve(folder, w)))) return undefined;
+  }
+  return words;
+}
+/** The command as it may run without asking, or undefined. */
+const harmless = (words: string[], folder: string) => readOnlyGit(words, folder) ?? folderSize(words, folder);
 
 /**
  * Splits `a && b | c` into the words of each command. Returns undefined for anything that
@@ -253,5 +276,5 @@ export function exactPatterns(call: ToolCall, folder: string): string[] | undefi
   if (call.tool !== "Bash") return undefined;
   const parts = splitCommand(String(call.input.command ?? ""));
   if (!parts || parts.some((p) => p.some((w) => w === "" || /[\s*]/.test(w)))) return undefined;
-  return parts.filter((p) => !readOnlyGit(p, folder)).map((p) => p.join(" "));
+  return parts.filter((p) => !harmless(p, folder)).map((p) => p.join(" "));
 }

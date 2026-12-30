@@ -269,6 +269,7 @@ export class Daemon {
     if (folder && !this.busy.has(id) && hasWorkspace(id)) this.inFolder(folder, id, () => this.finishWorkspace(id, "a teammate", "unfinished request", folder));
     this.o.state.delete(`action:${id}`);
     this.o.state.delete(`approved:${id}`);
+    this.o.state.endThreadOk(id);
     this.o.state.dropApprovals(id);
     this.o.state.forgetSession(id);
   }
@@ -481,7 +482,7 @@ export class Daemon {
     this.o.state.dropApprovals(id, result.outcome === "paused" ? result.pausedAt : "");
     if (result.outcome === "paused") {
       for (const a of this.o.state.pending())
-        if (a.thread === id) this.tellOnce(`approval:${a.id}`, `Approve for ${a.sender}?`, `${describeCall(a)}\nagentpost approve ${a.id}`);
+        if (a.thread === id) this.tellOnce(`approval:${a.id}`, `Approve for ${a.sender}?`, `${describeCall(a)}\nagentpost approve ${a.id}, or with --thread for the whole question`);
       return this.renew(id, "waiting for approval");
     }
     if (result.outcome === "limit") {
@@ -639,7 +640,7 @@ export class Daemon {
     this.o.state.set(key, JSON.stringify({ id: a.id, prompt }));
     return { prompt };
   }
-  private async guard(p: { run: string; call: string } & ToolCall): Promise<GuardAnswer> {
+  private async guard(p: { run: string; call: string; transcript?: string } & ToolCall): Promise<GuardAnswer> {
     const active = this.runs.get(p.run);
     if (!active) return { decision: "deny", reason: "This run is not known to agentpost." };
     if (active.test) {
@@ -667,9 +668,15 @@ export class Daemon {
     const readable = thread.messages.flatMap((m) => m.files ?? []).flatMap((f) => f.local ?? []);
     const verdict: Verdict = attached.ask ?? judge(p, {
       folder, readable, allow: allowed, ask: lists.ask, ...(active.workspace && { workspace: active.workspace.path }),
+      // Claude Code keeps this folder next to the transcript. The path comes from its hook, not from the model.
+      ...(p.transcript?.endsWith(".jsonl") && { output: join(p.transcript.slice(0, -".jsonl".length), "tool-results") }),
     });
     if (verdict.decision === "redirect") return { decision: "deny", reason: verdict.reason };
     if (verdict.decision === "allow") return verdict;
+    if (verdict.unlisted && !known && !active.signal.aborted && this.o.state.isThreadAllowed(thread.id, thread.messages.length, this.o.now())) {
+      this.o.log(`allowed for thread ${short(thread.id)}: ${describeCall(p).slice(0, 200)}`);
+      return { decision: "allow", reason: "the owner allowed this for the whole thread" };
+    }
     if (verdict.unlisted && !known && trustIn(this.o.config(), thread.from) === "normal" && (await this.promptAllows(p, thread, lists)))
       return { decision: "allow", reason: "allowed by the owner's approval prompt" };
     if (this.runs.get(p.run) !== active || active.signal.aborted) return { decision: "deny", reason: "This run was stopped." };
@@ -988,6 +995,8 @@ export class Daemon {
       ...(reasoning && { reasoning }), ...(evidence && { evidence }), ...(next && { next }),
     });
     sent();
+    // The run may go on after its answer, but what was allowed for the question ends here.
+    this.o.state.endThreadOk(id);
     if (t.side === "sender") this.o.state.markShown(t.id, t.updatedAt);
     return t;
   }
@@ -1045,15 +1054,22 @@ export class Daemon {
     };
   }
 
-  private async approve(p: { id: number; approve: boolean; always?: boolean | string }) {
+  /** How many messages the thread had when this was asked. The owner has not agreed to anything written later. */
+  private messagesSeen(a: Approval): number {
+    if (a.tool === "start") return Number(a.call.slice("start:".length));
+    return [...this.runs.values()].find((r) => r.thread.id === a.thread)?.thread.messages.length ?? this.o.state.session(a.thread)?.handled ?? 0;
+  }
+  private async approve(p: { id: number; approve: boolean; always?: boolean | string; thread?: boolean }) {
     const a = this.o.state.approval(p.id);
     if (!a) throw new Error(`There is no approval ${p.id}.`);
     if (a.status !== "pending") throw new Error(`Approval ${p.id} was already ${a.status}.`);
+    if (p.thread && (!p.approve || p.always || !isThread(a))) throw new Error("--thread only goes with approving a question or request, without --always.");
     if (p.always && a.tool === "start") throw new Error("To stop being asked about this person, change `trust` in config.toml.");
     if (p.always && (!isThread(a) || filesIn(a).length)) throw new Error("To always send a file without asking, add its exact name to `share` in config.toml.");
     const patterns = p.approve && p.always ? (typeof p.always === "string" ? [p.always] : exactPatterns(a, this.folderOf(a.thread) ?? "/")) : [];
     if (!patterns) throw new Error("This command cannot be allowed for good, because it contains shell syntax. Approve it once instead.");
     this.o.state.decide(p.id, p.approve ? "approved" : "refused");
+    if (p.thread) this.o.state.allowThread(a.thread, this.messagesSeen(a), this.o.now() + this.o.config().approval_hours * 3600 * 1000);
     await this.carryOut(a, p.approve, "The owner did not want to send it.").catch(this.later);
     void this.chat?.sync().catch(this.chatFailed);
     for (const pattern of patterns) this.o.state.addAlways(a.project, pattern);
