@@ -31,6 +31,10 @@ describe("commands", () => {
     "git show HEAD~1", "git status", "git log --oneline -5", "git diff main..feature -- src/a.ts", "git show HEAD:src/a.ts", "git status && git log",
     "kubectl logs web-1 -n staging", "make test", "git status; make test", "kubectl logs 'web-1' -n staging | make test",
   ])("runs: %s", (c) => expect(bash(c)).toBe("allow"));
+  it("git -C only for the shared folder itself, with the same exclusions", () => {
+    expect(judge({ tool: "Bash", input: { command: `git -C ${folder} diff` } }, rules)).toMatchObject({ decision: "allow", updatedInput: { command: expect.stringMatching(/^git diff .*env/) } });
+    for (const c of [`git -C ${root} diff`, `git -C ${folder}/.. log`, `git -C ${folder} -C / log`, `git -C ${folder} push`]) expect(bash(c)).not.toBe("allow");
+  });
 
   it.each([
     "git push", "git blame --con=/etc/hostname src/a.ts", "git blame -S/etc/hostname src/a.ts", "git blame --ignore-revs-file=/etc/hostname src/a.ts",

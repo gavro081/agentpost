@@ -12,10 +12,11 @@ import { Exchange } from "./exchange.ts";
 import { listFolder } from "./files.ts";
 import { HubRefusal, type HubClient } from "./hub.ts";
 import type { Notify } from "./notify.ts";
-import { JUDGE_SYSTEM, answerPrompt, continuePrompt, describeReceived, describeThread, judgePrompt, systemPrompt } from "./prompts.ts";
+import { JUDGE_SYSTEM, answerPrompt, continuePrompt, describeFirstEdit, describeOverlap, describeReceived, describeThread, judgePrompt, systemPrompt } from "./prompts.ts";
 import { duplicateKey, isSimilar, keywords } from "../shared/rules.ts";
 import { findSecret, looksSecretPath } from "./secrets.ts";
 import type { Approval, State, Usage } from "./state.ts";
+import { checkouts, currentWork } from "./work.ts";
 import { closeWorkspace, openWorkspace, type Workspace } from "./workspace.ts";
 
 const CHECK_MS = 60_000;
@@ -68,6 +69,8 @@ export class Daemon {
   private availability: Availability | undefined;
   private connected = false;
   private readonly files: Exchange;
+  /** Projects with the work board switched on. */
+  private boards: string[] = [];
 
   constructor(options: DaemonOptions) {
     this.o = { config: loadConfig, now: Date.now, log: (l) => console.log(new Date().toISOString(), l), ...options };
@@ -94,6 +97,7 @@ export class Daemon {
         });
         for await (const e of events) {
           if (e.type === "file") await this.files.check(e.ref).catch((err) => this.o.log(`file: ${(err as Error).message}`));
+          else if (e.type === "overlap") await this.checkOverlaps().catch((err) => this.o.log(`work: ${(err as Error).message}`));
           else await this.check(e.ref);
           this.o.state.set(lastEvent, String(e.id));
         }
@@ -128,10 +132,37 @@ export class Daemon {
       for (const a of this.o.state.pending()) if (isThread(a)) await this.check(a.thread);
       await this.files.checkAll();
       for (const p of me.projects) await this.publishProfile(p.name);
+      this.boards = me.projects.filter((p) => p.features.board).map((p) => p.name);
+      for (const p of this.boards) await this.reportWork(p);
       await this.files.publish(me.projects.filter((p) => p.features.files).map((p) => p.name));
     } catch (e) {
       if (!this.stopping.signal.aborted) this.o.log(`check: ${(e as Error).message}`);
     }
+  }
+
+  /** Tells the hub which branches and files are being changed here. */
+  private async reportWork(project: string) {
+    const { folders } = forProject(this.o.config(), project);
+    const items = [...new Set(folders.flatMap(checkouts))].flatMap((f) => currentWork(f) ?? []);
+    // Two worktrees cannot have the same branch, but two clones can.
+    const unique = [...new Map(items.map((i) => [`${i.repo}\0${i.branch}`, i])).values()].slice(0, 50);
+    const [key, text] = [`work:${project}:${this.o.hub.signIn}`, JSON.stringify(unique)];
+    if (this.o.state.get(key) === text) return;
+    await this.o.hub.reportWork(project, { items: unique });
+    this.o.state.set(key, text);
+  }
+  private async checkOverlaps() {
+    for (const project of this.boards)
+      for (const o of await this.o.hub.overlaps(project))
+        if (!this.o.state.wasShown(o.id, o.updatedAt))
+          this.tellOnce(`${o.id}:${o.updatedAt}`, `${o.theirs.person} changes the same files`, `${o.paths.slice(0, 5).join(", ")}\n${o.theirs.branch}${o.theirs.goal ? `: ${o.theirs.goal}` : ""}`);
+  }
+  private async newOverlaps(project: string, repo: string): Promise<string[]> {
+    const { board } = (await this.o.hub.me()).projects.find((p) => p.name.toLowerCase() === project.toLowerCase())?.features ?? {};
+    if (!board) return [];
+    const fresh = (await this.o.hub.overlaps(project)).filter((o) => o.mine.repo === repo && !this.o.state.wasShown(o.id, o.updatedAt));
+    for (const o of fresh) this.o.state.markShown(o.id, o.updatedAt);
+    return fresh.map(describeOverlap);
   }
 
   private async publishProfile(project: string) {
@@ -571,6 +602,10 @@ export class Daemon {
       case "inbox": return this.inbox(p.cwd);
       case "search": return this.o.hub.search(await this.projectFor(p.cwd), p.text);
       case "web": return `${this.o.hub.base}/#login=${await this.o.hub.webCode()}`;
+      case "start_work": return this.startWork(p);
+      case "update_work": return this.updateWork(p);
+      case "list_work": return this.o.hub.work(await this.projectFor(p.cwd));
+      case "editing": return this.editing(p);
       case "features": return this.features(p.cwd);
       case "usage": return this.o.state.usageSince(this.o.now() - p.days * 24 * 3600 * 1000);
       case "remember": return this.remember(p.id);
@@ -603,6 +638,50 @@ export class Daemon {
     throw new Error(
       projects.length === 0 ? "You are not in any project yet. Ask an admin to add you."
         : `This folder belongs to no project. Add a .agentpost.toml with: project = "${projects[0]!.name}"  (yours: ${projects.map((x) => x.name).join(", ")})`);
+  }
+
+  private branchOf(cwd: string): string {
+    const branch = git(cwd, "branch", "--show-current");
+    if (!branch) throw new Error("This folder is not on a git branch.");
+    return branch;
+  }
+  private async startWork(p: { cwd: string; goal: string; approach?: string; areas?: string[]; branch?: string }) {
+    this.refuseSecrets(p.goal, p.approach);
+    const project = await this.projectFor(p.cwd);
+    const repo = repoName(p.cwd);
+    const branch = p.branch ?? this.branchOf(p.cwd);
+    return this.o.hub.startWork(project, { repo, branch, goal: p.goal, ...(p.approach && { approach: p.approach }), ...(p.areas && { areas: p.areas }) });
+  }
+  private async updateWork(p: { cwd: string; id?: number; goal?: string; approach?: string; areas?: string[]; status?: string; link?: string }) {
+    this.refuseSecrets(p.goal, p.approach);
+    const project = await this.projectFor(p.cwd);
+    const id = p.id ?? (await this.ownWork(project, p.cwd))?.id;
+    if (id === undefined) throw new Error("There is no work item for this branch yet. Use start_work.");
+    const { goal, approach, areas, status, link } = p;
+    return this.o.hub.updateWork(project, id, JSON.parse(JSON.stringify({ goal, approach, areas, status, link })));
+  }
+  private async ownWork(project: string, cwd: string) {
+    const [repo, branch] = [repoName(cwd), this.branchOf(cwd)];
+    return (await this.o.hub.work(project)).find((w) => w.person === this.o.account && w.repo === repo && w.branch === branch);
+  }
+  /**
+   * Called by a hook before an edit in the owner's own session. Once per branch, the first edit of undeclared work
+   * is held back if teammates have something in progress in this repo, because afterwards it is too late.
+   */
+  private async editing(p: { cwd: string }): Promise<{ hold: boolean; text: string } | undefined> {
+    const project = projectOf(p.cwd, this.o.config());
+    const branch = git(p.cwd, "branch", "--show-current");
+    if (!project || !branch) return undefined;
+    const repo = repoName(p.cwd);
+    const key = `reminded:${project}:${repo}:${branch}`;
+    if (this.o.now() - Number(this.o.state.get(key) ?? 0) < 7 * 24 * 3600 * 1000) return undefined;
+    const { projects } = await this.o.hub.me();
+    if (!projects.find((x) => x.name.toLowerCase() === project.toLowerCase())?.features.board) return undefined;
+    const work = (await this.o.hub.work(project)).filter((w) => w.repo === repo);
+    this.o.state.set(key, String(this.o.now()));
+    if (work.some((w) => w.person === this.o.account && w.branch === branch && w.goal)) return undefined;
+    const others = work.filter((w) => w.person !== this.o.account && w.branch !== branch && !w.stale);
+    return { hold: others.length > 0, text: describeFirstEdit(others) };
   }
 
   private async features(cwd: string) {
@@ -660,7 +739,7 @@ export class Daemon {
     return { project, folders: files.folders, files: list, given: this.o.state.givenSince(0).filter((g) => g.project === project).slice(0, 20) };
   }
 
-  private async send(p: { cwd: string; run?: string; to: string; kind: "question" | "request" | "note"; text: string; files?: string[]; action?: SendInput["action"]; force?: boolean; by?: "agent" | "human"; wait?: number }) {
+  private async send(p: { cwd: string; run?: string; to?: string; work?: number; kind: "question" | "request" | "note"; text: string; files?: string[]; action?: SendInput["action"]; force?: boolean; by?: "agent" | "human"; wait?: number }) {
     this.refuseSecrets(p.text);
     // A thread opened by a responder is always linked to the one it is handling, whatever the agent says.
     const active = p.run ? this.runs.get(p.run) : undefined;
@@ -669,11 +748,15 @@ export class Daemon {
     if (p.kind === "question" && !p.force && !active && p.by !== "human") {
       const similar = (await this.o.hub.search(project, p.text)).filter((t) => isSimilar(t.text, p.text)).slice(0, 3);
       // The very same question to the same person is handled by the hub.
-      if (similar.length && !similar.some((t) => duplicateKey(t.text) === duplicateKey(p.text) && t.to === p.to && t.side === "sender")) return { similar };
+      if (similar.length && !similar.some((t) => duplicateKey(t.text) === duplicateKey(p.text) && t.to === (p.to ?? t.to) && t.side === "sender")) return { similar };
     }
-    const files = await this.attach(p.files, active?.folder ?? p.cwd, project, p.to, active ? "agent" : (p.by ?? "agent"), active !== undefined);
+    const work = p.work === undefined ? undefined : (await this.o.hub.work(project)).find((w) => w.id === p.work);
+    if (p.work !== undefined && !work) throw new Error("There is no such work item. Use list_work.");
+    const to = work?.person ?? p.to;
+    if (!to) throw new Error("Who is it for? Set `to`, or `work` for the owner of a work item.");
+    const files = await this.attach(p.files, active?.folder ?? p.cwd, project, to, active ? "agent" : (p.by ?? "agent"), active !== undefined);
     const body: SendInput = {
-      to: p.to, kind: p.kind, text: p.text, files, repo: repoName(active?.folder ?? p.cwd), by: active ? "agent" : (p.by ?? "agent"),
+      to, kind: p.kind, text: p.text, files, ...(work && { work: work.id }), repo: work?.repo ?? repoName(active?.folder ?? p.cwd), by: active ? "agent" : (p.by ?? "agent"),
       ...(p.force && { force: true }), ...(p.action && { action: p.action }), ...(active && { parent: active.thread.id }),
     };
     const { thread, duplicate } = await this.o.hub.send(project, body);
@@ -763,7 +846,7 @@ export class Daemon {
       return inside(from, resolve(p.cwd)) || inside(resolve(p.cwd), from);
     });
     for (const t of mine) this.o.state.markShown(t.id, t.updatedAt);
-    return [...mine.map(describeThread), ...this.arrivedFiles(project)].join("\n\n");
+    return [...mine.map(describeThread), ...this.arrivedFiles(project), ...(await this.newOverlaps(project, repo))].join("\n\n");
   }
 
   private async status() {

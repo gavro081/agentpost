@@ -2,12 +2,13 @@ import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { Me } from "../../src/shared/api.ts";
 import { ApiError, api, enc, useLive } from "./api.ts";
+import { Board } from "./Board.tsx";
 import { People } from "./People.tsx";
 import { Threads } from "./Threads.tsx";
 import { Usage } from "./Usage.tsx";
 import "./style.css";
 
-const TABS = ["threads", "people", "usage"] as const;
+const TABS = ["threads", "board", "people", "usage"] as const;
 type Tab = (typeof TABS)[number];
 export interface Place {
   project: string;
@@ -47,7 +48,7 @@ function App() {
           </select>
         ) : <span>{project.name}</span>}
         <nav>
-          {TABS.map((t) => (
+          {TABS.filter((t) => t !== "board" || project.features.board).map((t) => (
             <a key={t} href={link({ project: project.name, tab: t })} aria-current={t === tab ? "page" : undefined}>{t[0]!.toUpperCase() + t.slice(1)}</a>
           ))}
         </nav>
@@ -58,6 +59,7 @@ function App() {
       </header>
       {error && <p className="problem" role="alert">Not up to date: {error.message}</p>}
       {tab === "threads" && <Threads me={me} project={project.name} {...(place.thread && { thread: place.thread })} />}
+      {tab === "board" && <Board project={project.name} />}
       {tab === "people" && <People me={me} project={project} changed={reload} />}
       {tab === "usage" && <Usage project={project.name} />}
     </>

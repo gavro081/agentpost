@@ -2,10 +2,10 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import type { Features, Member, SendResult, SharedName, Thread, ThreadSummary } from "../shared/api.ts";
+import type { Features, Member, SendResult, SharedName, Thread, ThreadSummary, WorkItem } from "../shared/api.ts";
 import { callDaemon, ensureDaemon } from "./local.ts";
 import type { FetchResult } from "./exchange.ts";
-import { ON_ARRIVAL, describeSimilar, describeThread } from "./prompts.ts";
+import { ON_ARRIVAL, ON_OVERLAP, describeSimilar, describeThread, describeWork } from "./prompts.ts";
 
 export async function serveMcp() {
   // Set when this is a responder's tool server.
@@ -29,8 +29,9 @@ export async function serveMcp() {
       "Use it for what only they can know, access or decide, not for what you can find yourself. " +
       "Give all the context in one message: they do not see your conversation. Never include secret values.",
     inputSchema: {
-      to: z.string().describe("Teammate's name, or something they offer to help with, such as 'staging infra'. `inbox` lists both."),
+      to: z.string().optional().describe("Teammate's name, or something they offer to help with, such as 'staging infra'. `inbox` lists both."),
       kind: z.enum(["question", "request", "note"]),
+      work: z.number().optional().describe("Number of a work item this is about. Goes to its owner, so `to` is not needed."),
       text: z.string(),
       action: z.object({ name: z.string(), params: z.record(z.string(), z.string()).optional() }).optional()
         .describe("With kind=request: run one of the teammate's named actions, listed by `inbox`. Fast, and needs no approval."),
@@ -101,6 +102,35 @@ export async function serveMcp() {
       if (r.state === "refused" || r.state === "expired") return reply(`Not sent: ${r.reason || r.state}`);
       return reply(`${r.state === "asking" ? `${p.from} has to approve this first.` : `Waiting for ${p.from}'s machine.`} Carry on; you are told in a later turn when it arrives.`);
     });
+
+  if (!run && features?.board !== false) {
+    const describe = {
+      approach: z.string().optional().describe("How, in a sentence or two"),
+      areas: z.array(z.string()).optional().describe("Parts of the code you expect to touch"),
+    };
+    server.registerTool("start_work", {
+      description: "Call this before you start changing code for a new task. Puts it on the team's work board and shows what teammates already have in progress in this repo.",
+      inputSchema: { goal: z.string().describe("One line: what will be different when it is done"), ...describe, branch: z.string().optional().describe("If it differs from the current branch") },
+    }, async (p) => {
+      const { item, others } = await call<{ item: WorkItem; others: WorkItem[] }>("start_work", p);
+      return reply(`On the board as #${item.id}, branch ${item.branch}. Set status to done with update_work when it is merged or dropped.\n${
+        others.length ? `\nIn progress by teammates in this repo:\n${others.map(describeWork).join("\n")}\n\n${ON_OVERLAP}` : "Nobody else has work in progress in this repo."}`);
+    });
+    server.registerTool("update_work", {
+      description: "Change your work item: for example when the goal changed, a merge request was opened, or it is done.",
+      inputSchema: {
+        id: z.number().optional().describe("Leave out for the current branch"),
+        goal: z.string().optional(), ...describe, status: z.enum(["active", "done"]).optional(), link: z.string().optional().describe("Merge request address"),
+      },
+    }, async (p) => reply(`Updated.\n${describeWork(await call<WorkItem>("update_work", p))}`));
+    server.registerTool("list_work", {
+      description: "What everyone in this project has in progress.",
+      inputSchema: {},
+    }, async () => {
+      const items = await call<WorkItem[]>("list_work");
+      return reply(items.length ? items.map(describeWork).join("\n") : "Nothing is in progress.");
+    });
+  }
 
   if (!run)
     server.registerTool("inbox", {

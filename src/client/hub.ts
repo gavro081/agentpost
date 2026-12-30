@@ -1,7 +1,7 @@
 // Talks to the hub. The client always connects out; nothing connects to this machine.
 import { createHash } from "node:crypto";
 import type {
-  Activity, Availability, HubEvent, Me, Member, MoveInput, Profile, SendInput, SendResult, SharedName, Thread, ThreadSummary, Transfer, Usage,
+  Activity, Availability, HubEvent, Me, Member, MoveInput, Overlap, Profile, ReportInput, SendInput, SendResult, SharedName, Thread, ThreadSummary, Transfer, Usage, WorkItem,
 } from "../shared/api.ts";
 
 export class HubRefusal extends Error {
@@ -66,6 +66,12 @@ export class HubClient {
   threads = (project: string, all = false) => this.call<ThreadSummary[]>("GET", `/projects/${enc(project)}/threads${all ? "?all" : ""}`);
   addUsage = (id: string, usage: Usage) => this.call("POST", `/threads/${enc(id)}/usage`, usage);
   webCode = async () => (await this.call<{ code: string }>("POST", "/web-code")).code;
+  reportWork = (project: string, body: ReportInput) => this.call("PUT", `/projects/${enc(project)}/work`, body);
+  startWork = (project: string, body: { repo: string; branch: string; goal: string; approach?: string; areas?: string[] }) =>
+    this.call<{ item: WorkItem; others: WorkItem[] }>("POST", `/projects/${enc(project)}/work`, body);
+  updateWork = (project: string, id: number, body: object) => this.call<WorkItem>("PATCH", `/projects/${enc(project)}/work/${id}`, body);
+  work = (project: string) => this.call<WorkItem[]>("GET", `/projects/${enc(project)}/work`);
+  overlaps = (project: string) => this.call<Overlap[]>("GET", `/projects/${enc(project)}/overlaps`);
   search = (project: string, text: string) => this.call<Thread[]>("POST", `/projects/${enc(project)}/search`, { text });
   thread = (id: string) => this.call<Thread>("GET", `/threads/${enc(id)}`);
   send = (project: string, body: SendInput) => this.call<SendResult>("POST", `/projects/${enc(project)}/threads`, body);
