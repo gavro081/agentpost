@@ -1,7 +1,7 @@
 // Talks to the hub. The client always connects out; nothing connects to this machine.
 import { createHash } from "node:crypto";
 import type {
-  Activity, Availability, HubEvent, Me, Member, MoveInput, Profile, SendInput, SendResult, SharedName, Thread, ThreadSummary, Transfer,
+  Activity, Availability, HubEvent, Me, Member, MoveInput, Profile, SendInput, SendResult, SharedName, Thread, ThreadSummary, Transfer, Usage,
 } from "../shared/api.ts";
 
 export class HubRefusal extends Error {
@@ -64,6 +64,8 @@ export class HubClient {
   members = (project: string) => this.call<Member[]>("GET", `/projects/${enc(project)}/members`);
   setProfile = (project: string, profile: Profile) => this.call("PUT", `/projects/${enc(project)}/profile`, profile);
   threads = (project: string, all = false) => this.call<ThreadSummary[]>("GET", `/projects/${enc(project)}/threads${all ? "?all" : ""}`);
+  addUsage = (id: string, usage: Usage) => this.call("POST", `/threads/${enc(id)}/usage`, usage);
+  webCode = async () => (await this.call<{ code: string }>("POST", "/web-code")).code;
   search = (project: string, text: string) => this.call<Thread[]>("POST", `/projects/${enc(project)}/search`, { text });
   thread = (id: string) => this.call<Thread>("GET", `/threads/${enc(id)}`);
   send = (project: string, body: SendInput) => this.call<SendResult>("POST", `/projects/${enc(project)}/threads`, body);

@@ -65,6 +65,7 @@ export class Admin {
     const id = this.id("accounts", account);
     if (device !== undefined) return Number(this.store.run("DELETE FROM devices WHERE account = ? AND name = ?", id, device).changes);
     this.store.run("DELETE FROM invites WHERE account = ?", id);
+    this.store.run("DELETE FROM web_access WHERE account = ?", id);
     return Number(this.store.run("DELETE FROM devices WHERE account = ?", id).changes);
   }
   list() {

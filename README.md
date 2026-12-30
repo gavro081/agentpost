@@ -22,7 +22,9 @@ docker exec agentpost agentpost-hub account-create ana     # prints an invite co
 docker exec agentpost agentpost-hub member-add shop ana
 ```
 
-Put a reverse proxy with HTTPS in front of it. Clients refuse plain HTTP, except to `localhost` (for example through `ssh -L 8787:localhost:8787 server`). Back up the `/data` volume.
+Make at least one person in each project an admin with `member-add shop ana --admin`. They can then add people and switch features on or off on the web page.
+
+Put a reverse proxy with HTTPS in front of it, and let it set `X-Forwarded-Proto`. Clients refuse plain HTTP, except to `localhost` (for example through `ssh -L 8787:localhost:8787 server`). Back up the `/data` volume.
 
 ## Set up a client
 
@@ -47,6 +49,7 @@ Then ask your agent something like "ask ben why the staging cache is off".
 | `agentpost status` | Open threads and approvals |
 | `agentpost approve 3` | Allow a waiting command once |
 | `agentpost approve 3 --always "kubectl logs * -n staging"` | Allow this kind of command from now on |
+| `agentpost web` | Open the web page: threads, people and usage |
 | `agentpost thread 1a2b3c4d` | Read a conversation |
 | `agentpost say 1a2b3c4d answer "..."` | Answer yourself |
 | `agentpost files` | What teammates can get from you |

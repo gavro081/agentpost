@@ -60,6 +60,17 @@ export const ProfileBody = z.strictObject({
   })).max(100),
 });
 
+export const FeaturesBody = z.strictObject({ files: z.boolean(), board: z.boolean() });
+export type Features = z.infer<typeof FeaturesBody>;
+const count = z.number().int().min(0);
+export const UsageBody = z.strictObject({ model: name, runs: count.max(1), input: count, cached: count, output: count });
+export type Usage = z.infer<typeof UsageBody>;
+export interface UsageRow extends Usage {
+  /** Whose responder ran, and for whom. */
+  owner: string;
+  sender: string;
+}
+
 export type Profile = z.infer<typeof ProfileBody>;
 export type SendInput = z.input<typeof SendBody>;
 export type MoveInput = z.input<typeof MoveBody>;
@@ -159,7 +170,7 @@ export interface Me {
   account: string;
   device: string;
   availability: Availability;
-  projects: { name: string; role: "admin" | "member" }[];
+  projects: { name: string; role: "admin" | "member"; features: Features }[];
 }
 
 export interface HubEvent {
