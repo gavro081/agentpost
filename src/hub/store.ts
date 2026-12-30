@@ -65,8 +65,16 @@ CREATE TABLE profiles (
 );
 `;
 
+const ANSWERS = `
+CREATE VIRTUAL TABLE answers USING fts5(thread UNINDEXED, project UNINDEXED, question, answer);
+INSERT INTO answers SELECT t.id, t.project,
+  (SELECT text FROM messages WHERE thread = t.id AND seq = 1),
+  (SELECT text FROM messages WHERE thread = t.id AND move = 'answer' ORDER BY seq DESC LIMIT 1)
+  FROM threads t WHERE t.is_open = 0 AND t.action IS NULL AND EXISTS (SELECT 1 FROM messages WHERE thread = t.id AND move = 'answer');
+`;
+
 /** Each entry moves the database one version forward. Never edit an entry that has been released. */
-const MIGRATIONS = [SCHEMA, FILES, PROFILES];
+const MIGRATIONS = [SCHEMA, FILES, PROFILES, ANSWERS];
 
 export type Row = Record<string, any>;
 

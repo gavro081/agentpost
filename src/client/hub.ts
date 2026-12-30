@@ -64,6 +64,7 @@ export class HubClient {
   members = (project: string) => this.call<Member[]>("GET", `/projects/${enc(project)}/members`);
   setProfile = (project: string, profile: Profile) => this.call("PUT", `/projects/${enc(project)}/profile`, profile);
   threads = (project: string, all = false) => this.call<ThreadSummary[]>("GET", `/projects/${enc(project)}/threads${all ? "?all" : ""}`);
+  search = (project: string, text: string) => this.call<Thread[]>("POST", `/projects/${enc(project)}/search`, { text });
   thread = (id: string) => this.call<Thread>("GET", `/threads/${enc(id)}`);
   send = (project: string, body: SendInput) => this.call<SendResult>("POST", `/projects/${enc(project)}/threads`, body);
   move = (id: string, body: MoveInput) => this.call<Thread>("POST", `/threads/${enc(id)}/moves`, body);

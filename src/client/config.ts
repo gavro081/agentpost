@@ -29,6 +29,9 @@ const Responder = z.strictObject({
 const Approvals = z.strictObject({
   allow: z.array(z.string()).default([]),
   ask: z.array(z.string()).default([]),
+  /** What may run without asking, in your own words. A small model decides about anything not on a list. */
+  prompt: z.string().default(""),
+  prompt_model: z.string().default("haiku"),
 });
 const Files = z.strictObject({
   share: z.array(z.string()).default([]),
@@ -97,6 +100,8 @@ export function forProject(config: Config, project: string) {
     // Lists add up: a project can add rules but not lose the personal "ask" ones.
     allow: [...config.approvals.allow, ...(p?.approvals?.allow ?? [])],
     ask: [...config.approvals.ask, ...(p?.approvals?.ask ?? [])],
+    prompt: p?.approvals?.prompt ?? config.approvals.prompt,
+    promptModel: p?.approvals?.prompt_model ?? config.approvals.prompt_model,
   };
 }
 

@@ -71,6 +71,8 @@ export function buildServer(store: Store, now: () => number = Date.now): Fastify
     });
     api.get("/projects/:project/threads", (req) =>
       hub.threads(req.caller, project(req), (req.query as { all?: string }).all === undefined));
+    api.post("/projects/:project/search", (req) =>
+      hub.search(req.caller, project(req), z.strictObject({ text: z.string().max(8000) }).parse(req.body).text));
     api.post("/projects/:project/threads", (req) => hub.send(req.caller, project(req), SendBody.parse(req.body)));
     api.get("/threads/:id", (req) => hub.thread(req.caller, id(req)));
     api.post("/threads/:id/moves", (req) => hub.move(req.caller, id(req), MoveBody.parse(req.body)));

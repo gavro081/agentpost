@@ -143,6 +143,18 @@ export function expire(state: ThreadState, now: number): ThreadState | undefined
 export const duplicateKey = (text: string): string =>
   text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 
+const COMMON_WORDS = new Set(
+  "the and for are was with that this what which when where who how why does did can could would should you your our from have has not but its into about there their them then than also please use used using".split(" "));
+/** The words that carry the meaning of a question. */
+export const keywords = (text: string): string[] =>
+  [...new Set(duplicateKey(text).split(" "))].filter((w) => w.length > 2 && !COMMON_WORDS.has(w));
+/** Whether an earlier question is close enough to show before asking again. */
+export function isSimilar(a: string, b: string): boolean {
+  const [x, y] = [new Set(keywords(a)), new Set(keywords(b))];
+  const common = x.intersection(y).size;
+  return common >= 3 && common / x.union(y).size >= 0.5;
+}
+
 /** A repeated question returns the earlier thread, unless that one ended without an answer. */
 export const blocksDuplicate = (state: ThreadState): boolean =>
   state.status === "open" || state.outcome === "answered" || state.outcome === "noted";

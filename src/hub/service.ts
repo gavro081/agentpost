@@ -6,7 +6,7 @@ import type {
   SharedNamesBody, Thread, ThreadSummary, Transfer,
 } from "../shared/api.ts";
 import {
-  LIMITS, RuleError, applyMove, blocksDuplicate, closeByHuman, duplicateKey, expire, newBudget, openThread, reopenByHuman,
+  LIMITS, RuleError, applyMove, blocksDuplicate, closeByHuman, duplicateKey, expire, keywords, newBudget, openThread, reopenByHuman,
   type Budget, type Move, type Side, type ThreadState,
 } from "../shared/rules.ts";
 import { HubError, hash } from "./admin.ts";
@@ -138,9 +138,24 @@ export class Hub {
       const seq = this.addMessage(id, side, c, input.by, input.move, input);
       this.attach(c, input.files, id, seq, side === "sender" ? row.receiver : row.sender, row.project, notify);
       this.saveState(id, step.state);
+      if (input.move === "answer" && row.action === null)
+        this.store.run(
+          "INSERT INTO answers (thread, project, question, answer) VALUES (?, ?, (SELECT text FROM messages WHERE thread = ? AND seq = 1), ?)",
+          id, row.project, id, input.text);
       notify("thread", id);
       return this.view(c, id);
     });
+  }
+
+  /** Answered threads that share words with the text, best match first. */
+  search(c: Caller, project: string, text: string): Thread[] {
+    const projectId = this.projectId(c, project);
+    // Every word is quoted, so nothing in the text is read as search syntax.
+    const query = keywords(text).slice(0, 30).map((w) => `"${w}"`).join(" OR ");
+    if (!query) return [];
+    return this.store
+      .all("SELECT thread FROM answers WHERE answers MATCH ? AND project = ? ORDER BY bm25(answers, 0, 0, 3, 1) LIMIT 10", query, projectId)
+      .map((r) => this.view(c, r.thread));
   }
 
   /** Any member of the project can close or reopen. */
@@ -158,6 +173,8 @@ export class Hub {
       const step = reopenByHuman(this.fresh(row, notify), this.now());
       this.saveBudget(row.budget, step.budget);
       this.saveState(id, step.state);
+      // The answer was not good enough, so it is not offered to others.
+      this.store.run("DELETE FROM answers WHERE thread = ?", id);
       notify("thread", id);
       return this.view(c, id);
     });

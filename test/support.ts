@@ -28,6 +28,8 @@ export interface Person {
   config: Config;
   script: Script;
   guardWorks: boolean;
+  /** What the small model behind the approval prompt says. */
+  judge?: (prompt: string) => string;
   version: string;
 }
 
@@ -55,6 +57,7 @@ export async function person(name: string, project = "shop", device = "laptop"):
       p.runs.push(r);
       return { outcome: "done", detail: "", usage, session: r.session ?? `s${++sessions}`, ...(await p.script(r, p.daemon)) };
     },
+    ask: async (r) => ({ text: p.judge!(r.prompt), usage }),
     runWithBrokenGuard: async () => ({ outcome: "done", detail: "refused", usage }),
   };
   p.daemon = new Daemon({

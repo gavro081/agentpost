@@ -13,7 +13,7 @@ export async function runHook(name: string | undefined) {
     try {
       const h = await stdin();
       const a = await callDaemon<GuardAnswer>(
-        "guard", { run: process.env.AGENTPOST_RUN, call: h.tool_use_id, tool: h.tool_name, input: h.tool_input }, 15_000);
+        "guard", { run: process.env.AGENTPOST_RUN, call: h.tool_use_id, tool: h.tool_name, input: h.tool_input }, 50_000);
       console.log(JSON.stringify({
         hookSpecificOutput: {
           hookEventName: "PreToolUse", permissionDecision: a.decision, permissionDecisionReason: a.reason,
