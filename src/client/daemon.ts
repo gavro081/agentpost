@@ -8,8 +8,8 @@ import type { Adapter, RunRequest } from "./adapters/adapter.ts";
 import { buildCommand, describeParameter, runAction } from "./actions.ts";
 import { forProject, git, inside, loadConfig, projectOf, repoName, trustIn, type Config } from "./config.ts";
 import { exactPatterns, judge, skipSecrets, targetOf, type ToolCall, type Verdict } from "./guard.ts";
-import { Exchange } from "./exchange.ts";
-import { listFolder } from "./files.ts";
+import { Exchange, type Uploaded } from "./exchange.ts";
+import { listShared } from "./files.ts";
 import { HubRefusal, type HubClient } from "./hub.ts";
 import type { Notify } from "./notify.ts";
 import { JUDGE_SYSTEM, answerPrompt, continuePrompt, describeFirstEdit, describeOverlap, describeReceived, describeThread, judgePrompt, systemPrompt } from "./prompts.ts";
@@ -17,7 +17,7 @@ import { duplicateKey, isSimilar, keywords } from "../shared/rules.ts";
 import { findSecret, looksSecretPath } from "./secrets.ts";
 import type { Approval, State, Usage } from "./state.ts";
 import { checkouts, currentWork } from "./work.ts";
-import { closeWorkspace, openWorkspace, type Workspace } from "./workspace.ts";
+import { closeWorkspace, hasWorkspace, openWorkspace, type Workspace } from "./workspace.ts";
 
 const CHECK_MS = 60_000;
 const RUN_LIMIT_MS = 15 * 60_000;
@@ -71,6 +71,8 @@ export class Daemon {
   private readonly files: Exchange;
   /** Projects with the work board switched on. */
   private boards: string[] = [];
+  private checking: Promise<void> = Promise.resolve();
+  private nextCheck: Promise<void> | undefined;
 
   constructor(options: DaemonOptions) {
     this.o = { config: loadConfig, now: Date.now, log: (l) => console.log(new Date().toISOString(), l), ...options };
@@ -121,7 +123,15 @@ export class Daemon {
   }
 
   /** Looks at everything that is open. Covers missed events, restarts, daily caps and expired approvals. */
-  async checkAll() {
+  checkAll(): Promise<void> {
+    // One at a time. A call during a check gets one that starts after it, so it sees the latest settings.
+    this.nextCheck ??= this.checking.then(() => {
+      this.nextCheck = undefined;
+      return (this.checking = this.checkEverything());
+    });
+    return this.nextCheck;
+  }
+  private async checkEverything() {
     try {
       await this.expireApprovals();
       const me = await this.o.hub.me();
@@ -172,7 +182,7 @@ export class Daemon {
         name, description: a.description, parameters: Object.fromEntries(Object.entries(a.parameters).map(([k, v]) => [k, describeParameter(v)])),
       })),
     };
-    const [key, text] = [`profile:${project}:${this.o.hub.signIn}`, JSON.stringify(profile)];
+    const [key, text] = [`offers:${project}:${this.o.hub.signIn}`, JSON.stringify(profile)];
     if (this.o.state.get(key) === text) return;
     await this.o.hub.setProfile(project, profile);
     this.o.state.set(key, text);
@@ -208,7 +218,8 @@ export class Daemon {
     if (cancel) this.busy.get(id)?.abort();
     const folder = this.o.state.session(id)?.folder;
     // Closed by a person while it was paused. A run that is still busy cleans up by itself.
-    if (folder && !this.busy.has(id)) closeWorkspace(folder, id, "unfinished request");
+    if (folder && !this.busy.has(id) && hasWorkspace(id)) this.inFolder(folder, id, () => this.finishWorkspace(id, "a teammate", "unfinished request", folder));
+    this.o.state.delete(`action:${id}`);
     this.o.state.dropApprovals(id);
     this.o.state.forgetSession(id);
   }
@@ -241,7 +252,12 @@ export class Daemon {
     const config = this.o.config();
     const trust = trustIn(config, t.from);
     if (trust === "never") return this.inFolder("", t.id, () => this.answer(t.id, "decline", `${this.o.account} does not take questions or requests from you through agentpost.`));
-    if (trust === "ask" && this.startApproval(t) !== "approved") return;
+    if (trust === "ask") {
+      const start = this.startApproval(t);
+      if (start === "pending") return;
+      if (start !== "approved")
+        return this.inFolder("", t.id, () => this.answer(t.id, "decline", start === "expired" ? "The owner did not answer in time." : `${this.o.account} declined this.`));
+    }
     if (t.action) return this.inFolder("", t.id, (cancelled) => this.runAction(t, cancelled));
     const session = this.o.state.session(t.id);
     if (!session?.paused && this.capReached()) return;
@@ -273,16 +289,18 @@ export class Daemon {
   }
 
   /** For people the owner wants to be asked about, nothing starts without an OK. */
-  private startApproval(t: Thread): "approved" | "pending" {
+  private startApproval(t: Thread): Approval["status"] {
     const call = `start:${t.messages.length}`;
     const known = this.o.state.approvalFor(t.id, call);
-    if (known?.status === "approved") return "approved";
-    if (!known) {
+    if (known) return known.status;
+    // Only the device that takes the turn asks, because only there an OK has an effect.
+    this.inFolder("", t.id, async () => {
+      if (!(await this.o.hub.claim(t.id))) return void this.retryAt.set(t.id, this.o.now() + CHECK_MS);
       this.o.state.addApproval(t, call, { tool: "start", input: { text: lastText(t) } }, `you want to be asked about everything from ${t.from}`, this.o.now());
       const { id } = this.o.state.approvalFor(t.id, call)!;
       this.tellOnce(`approval:${id}`, `Answer ${t.from}?`, `${lastText(t)}\nagentpost approve ${id}`);
-      void this.renew(t.id, "waiting for approval");
-    }
+      await this.renew(t.id, "waiting for approval");
+    });
     return "pending";
   }
 
@@ -295,6 +313,11 @@ export class Daemon {
     const { name, params } = t.action!;
     const { actions, folders } = forProject(this.o.config(), t.project);
     const action = Object.hasOwn(actions, name) ? actions[name] : undefined;
+    if (!action) {
+      // Another device of the owner may offer it.
+      const me = (await this.o.hub.members(t.project)).find((m) => m.name === this.o.account);
+      if (me?.actions.some((a) => a.name === name)) return void this.retryAt.set(t.id, this.o.now() + CHECK_MS);
+    }
     if (!action) return this.answer(t.id, "decline", `There is no action "${name}". Available: ${Object.keys(actions).join(", ") || "none"}.`);
     let command: string[];
     try {
@@ -303,11 +326,27 @@ export class Daemon {
       return this.answer(t.id, "decline", (e as Error).message);
     }
     if (!(await this.o.hub.claim(t.id))) return void this.retryAt.set(t.id, this.o.now() + CHECK_MS);
-    await this.renew(t.id, "working");
-    this.o.log(`action ${name} for ${t.from}: ${command.join(" ")}`);
-    const { ok, output } = await runAction(command, folders[0] ?? homedir(), action.seconds, AbortSignal.any([cancelled, this.stopping.signal]));
-    if (cancelled.aborted || this.stopping.signal.aborted) return;
-    await this.o.hub.move(t.id, { move: "answer", text: output, evidence: `${ok ? "Ran" : "Failed"}: ${command.join(" ")}` });
+    // Written down before it starts and when it ends, so that it runs once, even if the answer cannot be sent.
+    const key = `action:${t.id}`;
+    const earlier = this.o.state.get(key);
+    const before = earlier ? (JSON.parse(earlier) as { turn: number; result?: { text: string; evidence: string } }) : undefined;
+    let result = before?.turn === t.messages.length ? before.result : undefined;
+    if (before?.turn === t.messages.length && !result)
+      return this.answer(t.id, "escalate", `The owner's client was stopped while "${name}" ran, so it may or may not have finished. It was not started again.`);
+    if (!result) {
+      await this.renew(t.id, "working");
+      this.o.log(`action ${name} for ${t.from}: ${command.join(" ")}`);
+      this.o.state.set(key, JSON.stringify({ turn: t.messages.length }));
+      const keepClaim = setInterval(() => void this.renew(t.id, "working"), CHECK_MS);
+      const { ok, output } = await runAction(command, folders[0] ?? homedir(), action.seconds, AbortSignal.any([cancelled, this.stopping.signal]))
+        .finally(() => clearInterval(keepClaim));
+      if (cancelled.aborted || this.stopping.signal.aborted) return;
+      // The command itself stays private: the owner may have put addresses or passwords in it.
+      const given = Object.entries(params).map(([k, v]) => ` ${k}=${v}`).join("");
+      result = { text: output, evidence: `${ok ? "Ran" : "Failed"}: ${name}${given}`.slice(0, 2000) };
+      this.o.state.set(key, JSON.stringify({ turn: t.messages.length, result }));
+    }
+    await this.o.hub.move(t.id, { move: "answer", ...result });
   }
 
   private capReached(): boolean {
@@ -340,7 +379,7 @@ export class Daemon {
 
     const run = randomUUID();
     const signal = AbortSignal.any([cancelled, AbortSignal.timeout(RUN_LIMIT_MS)]);
-    const workspace = t.kind === "request" ? openWorkspace(folder, id) : undefined;
+    const workspace = t.kind === "request" ? await openWorkspace(folder, id) : undefined;
     this.runs.set(run, { thread: t, folder, project: t.project, ...(workspace && { workspace }) });
     await this.renew(id, "working");
     const keepClaim = setInterval(() => void this.renew(id, "working"), CHECK_MS);
@@ -366,7 +405,8 @@ export class Daemon {
     this.o.state.endRun(record, result.outcome, (this.o.now() - started) / 1000, result.usage);
     this.shareUsage(id, responder.model, afterApproval ? 0 : 1, result.usage);
     this.o.log(`responder for ${short(id)}: ${result.outcome}${result.outcome === "error" ? ` (${result.detail.slice(0, 300)})` : ""}`);
-    if (cancelled.aborted) return this.finishWorkspace(t, folder);
+    const finish = () => (t.kind === "request" ? this.finishWorkspace(t.id, t.from, t.text, folder) : undefined);
+    if (cancelled.aborted) return finish();
     // After a limit the same turn is tried again later, so it does not count as handled.
     if (result.session && result.outcome !== "limit") this.o.state.saveSession(id, result.session, folder, t.messages.length, result.outcome === "paused");
     // Only the call it is paused at can be approved. Others are made again, as new calls.
@@ -383,7 +423,7 @@ export class Daemon {
       return this.tellOnce(`limit:${result.retryAt}`, "Your agent's usage limit is reached", "Questions from teammates wait until it resets.");
     }
     const after = await this.o.hub.thread(id);
-    if (after.state.status === "closed") this.finishWorkspace(t, folder);
+    if (after.state.status === "closed") await finish();
     const unanswered = after.state.status === "open" && after.messages.length === t.messages.length;
     // A responder that ends without answering must not start again and again.
     if (unanswered)
@@ -406,10 +446,11 @@ export class Daemon {
     void this.o.hub.addUsage(thread, { model, runs, input, cached, output }).catch(() => {});
   }
 
-  private finishWorkspace(t: Thread, folder: string) {
-    if (t.kind !== "request") return;
-    const branch = closeWorkspace(folder, t.id, t.text);
-    if (branch) this.tellOnce(`branch:${t.id}`, `Changes for ${t.from}`, `On the local branch ${branch} in ${folder}. Look at them before you push.`);
+  private async finishWorkspace(id: string, from: string, title: string, folder: string) {
+    const left = await closeWorkspace(folder, id, title);
+    const branch = left.branch && `On the local branch ${left.branch} in ${folder}. Look at them before you push.`;
+    const kept = left.folder && `${branch ? "Some files could not be committed and are" : "They could not be committed and are"} still in ${left.folder}`;
+    if (branch || kept) this.tellOnce(`branch:${id}`, `Changes for ${from}`, [branch, kept].filter(Boolean).join("\n"));
   }
 
   private renew = async (id: string, activity: "idle" | "working" | "waiting for approval") => {
@@ -528,6 +569,9 @@ export class Daemon {
     if (!paths.length) return {};
     try {
       const receiver = p.tool.endsWith("send") ? String(p.input.to) : this.other(active.thread);
+      // An OK is for one person, and a capability can go to someone else each time.
+      const person = await this.o.hub.whoIs(active.project, receiver);
+      if (person !== receiver) return { problem: `Files go to one person. Set \`to\` to "${person}" for this.` };
       const [first] = await this.files.needsOk(paths, active.folder, active.project, receiver);
       return first ? { ask: { decision: "ask", reason: `${first.path}: ${first.reason}` } } : {};
     } catch (e) {
@@ -538,7 +582,7 @@ export class Daemon {
   private async expireApprovals() {
     const oldest = this.o.now() - this.o.config().approval_hours * 3600 * 1000;
     for (const a of this.o.state.pending())
-      if (a.created < oldest && this.o.state.decide(a.id, "expired")) await this.carryOut(a, false, "The owner did not answer in time.");
+      if (a.created < oldest && this.o.state.decide(a.id, "expired")) await this.carryOut(a, false, "The owner did not answer in time.").catch(this.later);
   }
 
   /** Where a thread is handled. A run that is just stopping has not saved its session yet. */
@@ -546,15 +590,14 @@ export class Daemon {
     return [...this.runs.values()].find((r) => r.thread.id === thread)?.folder ?? this.o.state.session(thread)?.folder;
   }
 
+  /** The decision is saved. What follows from it is tried again at the next check. */
+  private later = (e: Error) => this.o.log(`decision not carried out yet: ${e.message}`);
   /** What follows from a decision, apart from continuing a paused responder. */
   private async carryOut(a: Approval, approved: boolean, reason: string) {
-    if (a.tool === "start") {
-      if (!approved) await this.answer(a.thread, "decline", reason.includes("in time") ? reason : `${this.o.account} declined this.`);
-      return;
-    }
-    if (a.tool === "get_file") return this.files.decided(a.thread.slice("file:".length), String(a.input.path), approved, reason);
+    if (a.tool === "start") return this.check(a.thread);
+    if (a.tool === "get_file") return this.files.decided(a.thread.slice("file:".length), a.input, approved, reason);
     if (!approved) return;
-    if (a.tool === "attach") return this.files.approveFile(String(a.input.to), String(a.input.path));
+    if (a.tool === "attach") return this.o.state.addFileOk(String(a.input.to), String(a.input.path), String(a.input.sha));
     const paths = filesIn(a);
     const folder = this.folderOf(a.thread);
     if (!paths.length || !folder) return;
@@ -571,8 +614,8 @@ export class Daemon {
   }
 
   /** Uploads attachments. In the owner's own session, a sensitive file first needs their OK. */
-  private async attach(paths: string[] | undefined, cwd: string, project: string, to: string, by: "agent" | "human", inRun: boolean): Promise<string[]> {
-    if (!paths?.length) return [];
+  private async attach(paths: string[] | undefined, cwd: string, project: string, to: string, by: "agent" | "human", inRun: boolean): Promise<Uploaded> {
+    if (!paths?.length) return { ids: [], sent: () => {} };
     const needed = await this.files.needsOk(paths, cwd, project, to);
     if (by === "human") for (const f of needed) this.o.state.addFileOk(to, f.path, f.sha);
     else if (needed.length && inRun) throw new Error("A file still needs the owner's OK.");
@@ -580,9 +623,10 @@ export class Daemon {
       const ids = needed.map((f) => {
         const thread = { id: `attach:${to}`, from: to, project, text: "your own agent wants to send this file to them" };
         const call = `${f.path}:${f.sha}`;
-        const known = this.o.state.approvalFor(thread.id, call);
+        let known = this.o.state.approvalFor(thread.id, call);
         if (known?.status === "refused") throw new Error(`Your user does not want to send ${f.path}.`);
-        if (!known) this.o.state.addApproval(thread, call, { tool: "attach", input: { path: f.path, to } }, f.reason, this.o.now());
+        if (known?.status === "expired") known = void this.o.state.forgetApproval(known.id);
+        if (!known) this.o.state.addApproval(thread, call, { tool: "attach", input: { path: f.path, to, sha: f.sha } }, f.reason, this.o.now());
         return this.o.state.approvalFor(thread.id, call)!.id;
       });
       throw new Error(
@@ -625,6 +669,7 @@ export class Daemon {
         void this.checkAll();
         return me;
       }
+      case "check": return this.checkAll();
       case "stop": setImmediate(() => process.emit("SIGTERM")); return null;
       default: throw new Error(`Unknown method ${method}.`);
     }
@@ -735,7 +780,7 @@ export class Daemon {
   private async sharing(cwd: string, name?: string) {
     const project = name ?? (await this.projectFor(cwd));
     const { files } = forProject(this.o.config(), project);
-    const list = (await Promise.all(files.folders.map((f) => listFolder(f, files)))).flat();
+    const list = await listShared(files);
     return { project, folders: files.folders, files: list, given: this.o.state.givenSince(0).filter((g) => g.project === project).slice(0, 20) };
   }
 
@@ -752,14 +797,16 @@ export class Daemon {
     }
     const work = p.work === undefined ? undefined : (await this.o.hub.work(project)).find((w) => w.id === p.work);
     if (p.work !== undefined && !work) throw new Error("There is no such work item. Use list_work.");
-    const to = work?.person ?? p.to;
+    let to = work?.person ?? p.to;
     if (!to) throw new Error("Who is it for? Set `to`, or `work` for the owner of a work item.");
-    const files = await this.attach(p.files, active?.folder ?? p.cwd, project, to, active ? "agent" : (p.by ?? "agent"), active !== undefined);
+    if (p.files?.length) to = await this.o.hub.whoIs(project, to);
+    const { ids: files, sent } = await this.attach(p.files, active?.folder ?? p.cwd, project, to, active ? "agent" : (p.by ?? "agent"), active !== undefined);
     const body: SendInput = {
       to, kind: p.kind, text: p.text, files, ...(work && { work: work.id }), repo: work?.repo ?? repoName(active?.folder ?? p.cwd), by: active ? "agent" : (p.by ?? "agent"),
       ...(p.force && { force: true }), ...(p.action && { action: p.action }), ...(active && { parent: active.thread.id }),
     };
     const { thread, duplicate } = await this.o.hub.send(project, body);
+    sent();
     if (thread.side === "sender") this.o.state.markSent(thread.id, active?.folder ?? resolve(p.cwd));
     // A responder does not wait: that would hold up everything else in this folder.
     const wait = active ? 0 : (p.wait ?? this.o.config().wait_seconds);
@@ -797,11 +844,12 @@ export class Daemon {
     const thread = active?.thread ?? (await this.findThread(p.id));
     const { id } = thread;
     const { move, text, reasoning, evidence, next } = p;
-    const files = await this.attach(p.files, active?.folder ?? p.cwd ?? "/", thread.project, this.other(thread), active ? "agent" : (p.by ?? "agent"), active !== undefined);
+    const { ids: files, sent } = await this.attach(p.files, active?.folder ?? p.cwd ?? "/", thread.project, this.other(thread), active ? "agent" : (p.by ?? "agent"), active !== undefined);
     const t = await this.o.hub.move(id, {
       move, text, files, by: active ? "agent" : (p.by ?? "agent"),
       ...(reasoning && { reasoning }), ...(evidence && { evidence }), ...(next && { next }),
     });
+    sent();
     if (t.side === "sender") this.o.state.markShown(t.id, t.updatedAt);
     return t;
   }
@@ -868,7 +916,7 @@ export class Daemon {
     const patterns = p.approve && p.always ? (typeof p.always === "string" ? [p.always] : exactPatterns(a, this.folderOf(a.thread) ?? "/")) : [];
     if (!patterns) throw new Error("This command cannot be allowed for good, because it contains shell syntax. Approve it once instead.");
     this.o.state.decide(p.id, p.approve ? "approved" : "refused");
-    await this.carryOut(a, p.approve, "The owner did not want to send it.");
+    await this.carryOut(a, p.approve, "The owner did not want to send it.").catch(this.later);
     for (const pattern of patterns) this.o.state.addAlways(a.project, pattern);
     if (isThread(a)) void this.check(a.thread).catch((e) => this.o.log(`check: ${(e as Error).message}`));
     return { approval: a, patterns };

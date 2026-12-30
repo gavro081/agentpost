@@ -84,6 +84,10 @@ export class State {
     this.run("INSERT INTO kv VALUES (?, ?) ON CONFLICT DO UPDATE SET value = excluded.value", key, value);
   }
 
+  delete(key: string) {
+    this.run("DELETE FROM kv WHERE key = ?", key);
+  }
+
   // ---- responder conversations ----
   session(thread: string): { session: string; folder: string; handled: number; paused: boolean } | undefined {
     const row = this.one("SELECT session, folder, handled, paused FROM sessions WHERE thread = ?", thread);
@@ -134,6 +138,13 @@ export class State {
   // ---- approvals ----
   approvalFor(thread: string, call: string): Approval | undefined {
     return toApproval(this.one("SELECT * FROM approvals WHERE thread = ? AND call = ?", thread, call));
+  }
+  latestApproval(thread: string): Approval | undefined {
+    return toApproval(this.one("SELECT * FROM approvals WHERE thread = ? ORDER BY id DESC LIMIT 1", thread));
+  }
+  /** So that the same thing can be asked again. */
+  forgetApproval(id: number) {
+    this.run("DELETE FROM approvals WHERE id = ?", id);
   }
   approval(id: number): Approval | undefined {
     return toApproval(this.one("SELECT * FROM approvals WHERE id = ?", id));

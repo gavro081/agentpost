@@ -44,7 +44,7 @@ export async function serveMcp() {
     const { thread, duplicate, waiting } = result;
     const id = thread.id.slice(0, 8);
     const before = duplicate ? "This was asked before; here is that thread. Use force=true if it may be out of date.\n" : "";
-    if (p.kind === "note") return reply(`${before}Note delivered (thread ${id}).`);
+    if (p.kind === "note") return reply(duplicate ? `Not sent again: this person already got the same note (thread ${id}).` : `Note delivered (thread ${id}).`);
     if (!waiting) return reply(before + describeThread(thread));
     return reply(`${before}No answer yet (thread ${id}: ${thread.status}). Carry on with other work and tell your user. The answer appears in a later turn; do not poll for it.`);
   });

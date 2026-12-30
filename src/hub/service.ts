@@ -156,18 +156,26 @@ export class Hub {
   members(c: Caller, project: string): Member[] {
     return this.store
       .all(
-        `SELECT a.id, a.name, a.availability, m.role, f.profile FROM memberships m JOIN accounts a ON a.id = m.account
-         LEFT JOIN profiles f ON f.project = m.project AND f.account = m.account WHERE m.project = ? ORDER BY a.name`,
+        `SELECT a.id, a.name, a.availability, m.role, m.project FROM memberships m JOIN accounts a ON a.id = m.account
+         WHERE m.project = ? ORDER BY a.name`,
         this.projectId(c, project))
       .map((m) => ({
         name: m.name, role: m.role, availability: m.availability, online: this.listeners.has(m.id),
-        ...(m.profile ? (JSON.parse(m.profile) as Profile) : { helps: [], actions: [] }),
+        ...this.profile(m.project, m.id),
       }));
+  }
+  /** What a person offers on any of their devices. */
+  private profile(project: number, account: number): Profile {
+    const all = this.store
+      .all("SELECT f.profile FROM profiles f JOIN devices d ON d.id = f.device WHERE f.project = ? AND f.account = ? ORDER BY f.device", project, account)
+      .map((f) => JSON.parse(f.profile) as Profile);
+    const actions = new Map(all.flatMap((p) => p.actions).map((a) => [a.name, a]));
+    return { helps: [...new Set(all.flatMap((p) => p.helps))], actions: [...actions.values()] };
   }
   setProfile(c: Caller, project: string, profile: Profile) {
     this.store.run(
-      "INSERT INTO profiles (project, account, profile) VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET profile = excluded.profile",
-      this.projectId(c, project), c.account, JSON.stringify(profile));
+      "INSERT INTO profiles (project, account, device, profile) VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET profile = excluded.profile",
+      this.projectId(c, project), c.account, c.device, JSON.stringify(profile));
   }
 
   // ---- threads ----
@@ -189,14 +197,15 @@ export class Hub {
         const same = this.store
           .all("SELECT * FROM threads WHERE project = ? AND sender = ? AND receiver = ? AND dup_key = ? AND kind = ? ORDER BY created DESC",
             projectId, c.account, to.id, key, input.kind)
-          .find((t) => blocksDuplicate(this.fresh(t, notify)));
+          .find((t) => blocksDuplicate(this.fresh(t, notify)) && this.sameFiles(t.id, input.files));
+        if (same) this.dropUploads(c, input.files);
         if (same) return { thread: this.view(c, same.id), duplicate: true };
       }
 
       const opened = this.store.one(
         `SELECT count(*) AS n FROM threads t JOIN messages m ON m.thread = t.id AND m.seq = 1
-         WHERE t.sender = ? AND t.receiver = ? AND t.created > ? AND m.by = 'agent' AND (t.action IS NULL) = ?`,
-        c.account, to.id, this.now() - 60 * 60 * 1000, input.action ? 0 : 1)!.n;
+         WHERE t.sender = ? AND t.receiver = ? AND t.created > ? AND m.by = 'agent' AND (t.action IS NULL) = ? AND (t.kind = 'note') = ?`,
+        c.account, to.id, this.now() - 60 * 60 * 1000, input.action ? 0 : 1, input.kind === "note" ? 1 : 0)!.n;
       if (input.by === "agent" && opened >= (input.action ? LIMITS.actionsPerHour : LIMITS.threadsPerHour))
         throw new RuleError("limit", `Your agent has already opened ${opened} threads with this person in the last hour. Tell your user.`);
 
@@ -285,6 +294,7 @@ export class Hub {
       const { row, side } = this.participant(c, id);
       const state = this.fresh(row, notify);
       if (state.status !== "open" || state.waiting.on !== "agent" || state.waiting.side !== side) return false;
+      if (!this.isMember(row.project, side === "sender" ? row.receiver : row.sender)) return false;
       if (row.claim_device !== null && row.claim_device !== c.device && row.claim_until > this.now()) return false;
       this.store.run("UPDATE threads SET claim_device = ?, claim_until = ? WHERE id = ?", c.device, this.now() + CLAIM_MS, id);
       return true;
@@ -313,10 +323,19 @@ export class Hub {
 
   expireDue() {
     this.write((notify) => {
-      for (const row of this.store.all("SELECT * FROM threads WHERE is_open = 1")) this.fresh(row, notify);
+      for (const row of this.store.all("SELECT * FROM threads WHERE is_open = 1")) {
+        const state = this.fresh(row, notify);
+        // Nothing is done any more for someone who has left the project, or asked of them.
+        if (state.status !== "open" || (this.isMember(row.project, row.sender) && this.isMember(row.project, row.receiver))) continue;
+        this.saveState(row.id, closeByHuman(state, this.now()));
+        notify("thread", row.id);
+      }
       this.store.run("DELETE FROM events WHERE at < ?", this.now() - EVENT_KEEP_MS);
       const old = this.store.all(
-        "SELECT id FROM transfers WHERE state IN ('requested', 'asking', 'ready') AND updated < ?", this.now() - FILE_KEEP_MS);
+        `SELECT id FROM transfers t WHERE state IN ('requested', 'asking', 'ready') AND (updated < ?
+         OR NOT EXISTS (SELECT 1 FROM memberships m WHERE m.project = t.project AND m.account = t.owner)
+         OR (receiver IS NOT NULL AND NOT EXISTS (SELECT 1 FROM memberships m WHERE m.project = t.project AND m.account = t.receiver)))`,
+        this.now() - FILE_KEEP_MS);
       for (const { id } of old) {
         this.store.run("UPDATE transfers SET state = 'expired', updated = ? WHERE id = ?", this.now(), id);
         this.store.run("DELETE FROM contents WHERE transfer = ?", id);
@@ -405,6 +424,10 @@ export class Hub {
       const t = this.transferRow(c, id);
       if (t.receiver !== c.account) throw notFound();
       if (t.state !== "ready") return;
+      // Any device of the receiver may be the one that answers, so an attachment stays until all of them have it.
+      this.store.run("INSERT OR IGNORE INTO collected VALUES (?, ?)", id, c.device);
+      if (t.receiver_device === null &&
+        this.store.one("SELECT 1 FROM devices WHERE account = ? AND id NOT IN (SELECT device FROM collected WHERE transfer = ?)", c.account, id)) return;
       this.store.run("UPDATE transfers SET state = 'collected', updated = ? WHERE id = ?", this.now(), id);
       this.store.run("DELETE FROM contents WHERE transfer = ?", id);
       notify("file", id);
@@ -416,8 +439,9 @@ export class Hub {
     return this.store
       .all(
         `SELECT t.id FROM transfers t JOIN memberships m ON m.project = t.project AND m.account = ?
-         WHERE (t.owner = ? AND t.state IN ('requested', 'asking')) OR (t.receiver = ? AND t.state = 'ready') ORDER BY t.created`,
-        c.account, c.account, c.account)
+         WHERE (t.owner = ? AND t.state IN ('requested', 'asking')) OR (t.receiver = ? AND t.state = 'ready'
+           AND NOT EXISTS (SELECT 1 FROM collected k WHERE k.transfer = t.id AND k.device = ?)) ORDER BY t.created`,
+        c.account, c.account, c.account, c.device)
       .map(({ id }) => this.transfer(c, id));
   }
   transfer(c: Caller, id: string): Transfer {
@@ -465,6 +489,20 @@ export class Hub {
     }
   }
 
+  /** Whether the thread was opened with exactly these contents. */
+  private sameFiles(thread: string, ids: string[]): boolean {
+    const hashes = (rows: Row[]) => rows.map((f) => `${f.path} ${f.hash}`).sort().join("\n");
+    return hashes(this.store.all("SELECT path, hash FROM transfers WHERE thread = ? AND seq = 1", thread)) ===
+      hashes(ids.flatMap((id) => this.store.one("SELECT path, hash FROM transfers WHERE id = ?", id) ?? []));
+  }
+  private dropUploads(c: Caller, ids: string[]) {
+    for (const id of ids) {
+      if (!this.store.one("SELECT 1 FROM transfers WHERE id = ? AND owner = ? AND receiver IS NULL", id, c.account)) continue;
+      this.store.run("DELETE FROM contents WHERE transfer = ?", id);
+      this.store.run("DELETE FROM transfers WHERE id = ?", id);
+    }
+  }
+
   // ---- events ----
 
   lastEvent(): number {
@@ -509,6 +547,12 @@ export class Hub {
     const row = this.store.one("SELECT p.id FROM projects p JOIN memberships m ON m.project = p.id WHERE p.name = ? AND m.account = ?", name, c.account);
     if (!row) throw notFound();
     return row.id;
+  }
+  private isMember = (project: number, account: number): boolean =>
+    this.store.one("SELECT 1 FROM memberships WHERE project = ? AND account = ?", project, account) !== undefined;
+  /** Who a message to this name or capability would go to. */
+  whoIs(c: Caller, project: string, to: string): string {
+    return this.store.one("SELECT name FROM accounts WHERE id = ?", this.resolve(c, project, this.projectId(c, project), to))!.name;
   }
   /** A member's name, or something a member offers to help with: "staging infra". Prefers who can answer now. */
   private resolve(c: Caller, project: string, projectId: number, to: string): number {

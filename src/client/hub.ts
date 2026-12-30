@@ -66,6 +66,7 @@ export class HubClient {
   threads = (project: string, all = false) => this.call<ThreadSummary[]>("GET", `/projects/${enc(project)}/threads${all ? "?all" : ""}`);
   addUsage = (id: string, usage: Usage) => this.call("POST", `/threads/${enc(id)}/usage`, usage);
   webCode = async () => (await this.call<{ code: string }>("POST", "/web-code")).code;
+  whoIs = async (project: string, to: string) => (await this.call<{ name: string }>("GET", `/projects/${enc(project)}/who?to=${enc(to)}`)).name;
   reportWork = (project: string, body: ReportInput) => this.call("PUT", `/projects/${enc(project)}/work`, body);
   startWork = (project: string, body: { repo: string; branch: string; goal: string; approach?: string; areas?: string[] }) =>
     this.call<{ item: WorkItem; others: WorkItem[] }>("POST", `/projects/${enc(project)}/work`, body);

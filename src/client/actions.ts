@@ -22,7 +22,17 @@ export const describeParameter = (p: string | string[]) => (typeof p === "string
 
 export function runAction(command: string[], cwd: string, seconds: number, signal: AbortSignal): Promise<{ ok: boolean; output: string }> {
   return new Promise((resolve) => {
-    const child = spawn(command[0]!, command.slice(1), { cwd, stdio: ["ignore", "pipe", "pipe"], signal, timeout: seconds * 1000 });
+    const child = spawn(command[0]!, command.slice(1), { cwd, stdio: ["ignore", "pipe", "pipe"], detached: true });
+    let late = false;
+    // The whole group, because a script does not pass the signal on to what it started.
+    const stop = () => {
+      try {
+        if (child.pid) process.kill(-child.pid, "SIGKILL");
+      } catch {} // It has just ended.
+    };
+    const timer = setTimeout(() => { late = true; stop(); }, seconds * 1000);
+    signal.addEventListener("abort", stop, { once: true });
+    if (signal.aborted) stop();
     let output = "", cut = false, failure = "";
     const add = (d: string) => {
       output += d;
@@ -31,10 +41,13 @@ export function runAction(command: string[], cwd: string, seconds: number, signa
     };
     child.stdout.setEncoding("utf8").on("data", add);
     child.stderr.setEncoding("utf8").on("data", add);
-    child.on("error", (e) => (failure = e.message));
-    child.on("close", (code, killed) => {
+    // The message can contain words of the command, which are the owner's.
+    child.on("error", (e) => (failure = `could not be run (${(e as NodeJS.ErrnoException).code ?? "stopped"})`));
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", stop);
       const long = cut || output.length > MAX_OUTPUT;
-      const end = failure || (killed ? `stopped after ${seconds} seconds` : code === 0 ? "" : `exit code ${code}`);
+      const end = failure || (late ? `stopped after ${seconds} seconds` : code === 0 ? "" : `exit code ${code}`);
       const secret = findSecret(output);
       const text = secret ? `(The output is hidden, because it seems to contain ${secret}.)` : `${long ? "(earlier output left out)\n" : ""}${output.slice(-MAX_OUTPUT).trim() || "(no output)"}`;
       resolve({ ok: !end, output: end ? `${text}\n[${end}]` : text });

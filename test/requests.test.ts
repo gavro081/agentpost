@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { buildCommand } from "../src/client/actions.ts";
+import { buildCommand, runAction } from "../src/client/actions.ts";
 import { Config } from "../src/client/config.ts";
 import type { GuardAnswer } from "../src/client/daemon.ts";
 import { ask, person, read, settled, until, useHub, wants, type Person } from "./support.ts";
@@ -72,7 +72,7 @@ describe("named actions", () => {
     const [ana, ben] = [await person("ana"), await person("ben")];
     ben.config.projects.shop!.actions = { say: action({ word: ["hi", "bye"] }, "echo", "[{word}]", "$HOME;id"), slow: { ...(action({}, "sleep", "5") as object), seconds: 0.1 } as never, leak: action({}, "echo", "DB_PASSWORD=hunter2hunter2") };
     const { thread } = await run(ana, "say", { word: "hi" });
-    expect(thread.messages.at(-1)).toMatchObject({ move: "answer", text: "[hi] $HOME;id", evidence: "Ran: echo [hi] $HOME;id" });
+    expect(thread.messages.at(-1)).toMatchObject({ move: "answer", text: "[hi] $HOME;id", evidence: "Ran: say word=hi" });
     expect((await run(ana, "say", { word: "no" })).thread.messages.at(-1)).toMatchObject({ move: "decline", text: '"no" is not allowed for "word". Allowed: hi, bye.' });
     expect((await run(ana, "nope")).thread.status).toBe("declined");
     expect((await run(ana, "slow")).thread.messages.at(-1)!.text).toMatch(/stopped after 0.1 seconds/);
@@ -82,6 +82,12 @@ describe("named actions", () => {
     await ben.daemon.checkAll();
     const inbox = (await ana.daemon.handle("inbox", { cwd: ana.folder })) as { members: { name: string; actions: { name: string }[] }[] };
     expect(inbox.members.find((m) => m.name === "ben")!.actions.map((a) => a.name)).toEqual(["say", "slow", "leak"]);
+  });
+  it("a time limit also stops what a script has started", async () => {
+    const started = Date.now();
+    const r = await runAction(["sh", "-c", "sleep 4; echo no"], "/", 0.2, new AbortController().signal);
+    expect(r).toEqual({ ok: false, output: "(no output)\n[stopped after 0.2 seconds]" });
+    expect(Date.now() - started).toBeLessThan(2000);
   });
   it("parameters cannot add options or lines", () => {
     const a = action({ pod: "[^ ]+", n: "\\d{1,3}" }, "kubectl", "logs", "{pod}", "--since={n}m");

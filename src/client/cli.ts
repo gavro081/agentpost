@@ -112,6 +112,8 @@ async function main() {
       const known = me.projects.find((p) => p.name.toLowerCase() === project.toLowerCase());
       if (!known) throw new Error(`You are not in a project called "${project}".`);
       addFolder(known.name, folder);
+      // So that teammates see its files and branches right away.
+      await rpc("check");
       return console.log(`Your responder can now answer questions about ${project} from ${folder}.`);
     }
     case "setup":
