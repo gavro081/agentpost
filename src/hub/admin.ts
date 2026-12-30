@@ -1,0 +1,96 @@
+// Projects, accounts and access. Used by commands on the server.
+import { createHash, randomBytes } from "node:crypto";
+import type { Store } from "./store.ts";
+
+const INVITE_MS = 7 * 24 * 60 * 60 * 1000;
+
+export class HubError extends Error {
+  readonly status: number;
+  readonly code: string;
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export const hash = (secret: string) => createHash("sha256").update(secret).digest("hex");
+export const secret = (prefix: string) => `${prefix}_${randomBytes(24).toString("base64url")}`;
+
+export class Admin {
+  private readonly store: Store;
+  private readonly now: () => number;
+  constructor(store: Store, now: () => number = Date.now) {
+    this.store = store;
+    this.now = now;
+  }
+
+  private id(table: "accounts" | "projects", name: string): number {
+    const row = this.store.one(`SELECT id FROM ${table} WHERE name = ?`, name);
+    if (!row) throw new HubError(404, "not-found", `There is no ${table.slice(0, -1)} called "${name}".`);
+    return row.id;
+  }
+  private create(table: "accounts" | "projects", name: string) {
+    if (!/^[\p{L}\p{N}][\p{L}\p{N}._ -]{0,99}$/u.test(name))
+      throw new HubError(400, "bad-name", "A name starts with a letter or number and may contain spaces, dots, - and _.");
+    if (this.store.one(`SELECT 1 FROM ${table} WHERE name = ?`, name))
+      throw new HubError(409, "exists", `There is already a ${table.slice(0, -1)} called "${name}".`);
+    this.store.run(`INSERT INTO ${table} (name) VALUES (?)`, name);
+  }
+
+  createProject(name: string) {
+    this.create("projects", name);
+  }
+  /** Returns the one-time invite code. */
+  createAccount(name: string): string {
+    this.create("accounts", name);
+    return this.invite(name);
+  }
+  invite(account: string): string {
+    const code = secret("invite");
+    this.store.run("INSERT INTO invites (hash, account, expires) VALUES (?, ?, ?)", hash(code), this.id("accounts", account), this.now() + INVITE_MS);
+    return code;
+  }
+  addMember(project: string, account: string, role: "admin" | "member" = "member") {
+    this.store.run(
+      "INSERT INTO memberships (project, account, role) VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET role = excluded.role",
+      this.id("projects", project), this.id("accounts", account), role,
+    );
+  }
+  removeMember(project: string, account: string) {
+    this.store.run("DELETE FROM memberships WHERE project = ? AND account = ?", this.id("projects", project), this.id("accounts", account));
+  }
+  /** Revokes one device, or all of an account's devices and unused invites. */
+  revoke(account: string, device?: string): number {
+    const id = this.id("accounts", account);
+    if (device !== undefined) return Number(this.store.run("DELETE FROM devices WHERE account = ? AND name = ?", id, device).changes);
+    this.store.run("DELETE FROM invites WHERE account = ?", id);
+    return Number(this.store.run("DELETE FROM devices WHERE account = ?", id).changes);
+  }
+  list() {
+    return {
+      projects: this.store.all("SELECT name FROM projects ORDER BY name").map((p) => ({
+        name: p.name as string,
+        members: this.store.all(
+          `SELECT a.name, m.role FROM memberships m JOIN accounts a ON a.id = m.account JOIN projects p ON p.id = m.project
+           WHERE p.name = ? ORDER BY a.name`, p.name) as { name: string; role: string }[],
+      })),
+      accounts: this.store.all("SELECT id, name FROM accounts ORDER BY name").map((a) => ({
+        name: a.name as string,
+        devices: this.store.all("SELECT name FROM devices WHERE account = ?", a.id).map((d) => d.name as string),
+      })),
+    };
+  }
+
+  login(code: string, device: string): { token: string; account: string } {
+    return this.store.transaction(() => {
+      const invite = this.store.one(
+        "SELECT i.account, a.name FROM invites i JOIN accounts a ON a.id = i.account WHERE i.hash = ? AND i.expires > ?", hash(code), this.now());
+      if (!invite) throw new HubError(401, "bad-invite", "This invite code is wrong, used or expired. Ask an admin for a new one.");
+      this.store.run("DELETE FROM invites WHERE hash = ?", hash(code));
+      const token = secret("agentpost");
+      this.store.run("INSERT INTO devices (account, name, hash, created) VALUES (?, ?, ?, ?)", invite.account, device, hash(token), this.now());
+      return { token, account: invite.name };
+    });
+  }
+}
