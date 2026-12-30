@@ -33,7 +33,8 @@ CREATE TABLE given (
 CREATE TABLE published (project TEXT PRIMARY KEY, hub TEXT NOT NULL, names TEXT NOT NULL);
 `;
 const NOTES = `CREATE TABLE notes (id INTEGER PRIMARY KEY, project TEXT NOT NULL, question TEXT NOT NULL, answer TEXT NOT NULL, at INTEGER NOT NULL);`;
-const MIGRATIONS = [SCHEMA, FILES, NOTES];
+const CHAT = `CREATE TABLE chat_messages (ts TEXT PRIMARY KEY, channel TEXT NOT NULL, approval INTEGER NOT NULL, created INTEGER NOT NULL, title TEXT NOT NULL);`;
+const MIGRATIONS = [SCHEMA, FILES, NOTES, CHAT];
 
 export interface Approval {
   id: number;
@@ -48,6 +49,14 @@ export interface Approval {
   asked: string;
   status: "pending" | "approved" | "refused" | "expired";
   created: number;
+}
+/** An approval that was also sent to team chat. */
+export interface ChatMessage {
+  ts: string;
+  channel: string;
+  approval: number;
+  created: number;
+  title: string;
 }
 export interface Usage {
   input: number;
@@ -164,6 +173,15 @@ export class State {
   /** Withdraws what is still pending for a thread, except the call the run is paused at. */
   dropApprovals(thread: string, except = "") {
     this.run("DELETE FROM approvals WHERE thread = ? AND status = 'pending' AND call != ?", thread, except);
+  }
+  addChatMessage(m: ChatMessage) {
+    this.run("INSERT OR REPLACE INTO chat_messages (ts, channel, approval, created, title) VALUES (?, ?, ?, ?, ?)", m.ts, m.channel, m.approval, m.created, m.title);
+  }
+  chatMessages(): ChatMessage[] {
+    return this.all("SELECT * FROM chat_messages") as never;
+  }
+  removeChatMessage(ts: string) {
+    this.run("DELETE FROM chat_messages WHERE ts = ?", ts);
   }
   always(project: string): string[] {
     return this.all("SELECT pattern FROM always WHERE project = ?", project).map((r) => r.pattern);

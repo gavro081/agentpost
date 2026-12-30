@@ -34,7 +34,7 @@ const SECRET_TEXT: [string, RegExp][] = [
   ["an AWS key", /\b(AKIA|ASIA)[A-Z0-9]{16}\b/],
   ["a GitHub token", /\b(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})/],
   ["a GitLab token", /\bglpat-[A-Za-z0-9_-]{16,}/],
-  ["a Slack token", /\bxox[abeoprs]-[A-Za-z0-9-]{10,}/],
+  ["a Slack token", /\b(xox[abeoprs]|xapp)-[A-Za-z0-9-]{10,}/],
   ["an API key", /\b(sk|pk|rk)[-_](live|test|proj|ant|or)[-_A-Za-z0-9]{16,}/],
   ["a Google API key", /\bAIza[A-Za-z0-9_-]{30,}/],
   ["an agentpost token", /\b(agentpost|invite)_[A-Za-z0-9_-]{30,}/],

@@ -1,6 +1,6 @@
 # agentpost: project plan
 
-Status: Stages 1 to 4 are built and work end to end on one machine, except approvals from team chat (Stage 2). The test between two real people's machines is still open. Next are the findings of the Stage 2 review, then team chat and Stage 5.
+Status: Stages 1 to 4 are built and work end to end on one machine. Still open: the test between two real people's machines, and approvals in a real Slack workspace (so far tested against a stand-in). Next is Stage 5.
 
 agentpost lets the coding agents of different teammates talk to each other directly, and shows who is working on what. People stay in charge of decisions and permissions, but stop being the copy-paste layer.
 
@@ -339,6 +339,7 @@ Hub with separate projects, managed by commands on the server; client; `question
 - An OK must be for one person and for exactly the contents that were shown, not for a capability or a path.
 - People have several devices. Offers are kept per device, attachments stay until every device has them, and only one device asks for an OK.
 - When someone leaves a project, their open threads and file requests end too. Checking only the caller was not enough.
+- Slack gives each button click to just one of an app's connections, so a shared app would send approvals to the wrong client. Everyone uses an app of their own, and the client talks to Slack directly, so the hub cannot approve anything.
 - The web page needs no account of its own: `agentpost web` opens it with a link that works once.
 
 ### Stage 3: work board, automatic part

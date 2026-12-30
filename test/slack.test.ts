@@ -1,0 +1,131 @@
+import { createHash } from "node:crypto";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import type { Duplex } from "node:stream";
+import { afterEach, beforeEach, expect, it } from "vitest";
+import { describeCall } from "../src/client/daemon.ts";
+import { Slack, checkSlack, helloSlack } from "../src/client/slack.ts";
+import { State } from "../src/client/state.ts";
+import { until } from "./support.ts";
+
+/** Speaks as much of Slack's Web API and Socket Mode as the client uses. */
+let server: Server, api: string, calls: { method: string; token: string; body: any }[], sockets: Duplex[], acks: string[], failing: string | undefined;
+const settings = checkSlack({ user: "U123", app_token: "xapp-1", bot_token: "xoxb-1" });
+const frame = (text: string) => {
+  const data = Buffer.from(text);
+  const head = data.length < 126 ? Buffer.from([0x81, data.length]) : Buffer.from([0x81, 126, data.length >> 8, data.length & 255]);
+  return Buffer.concat([head, data]);
+};
+const emit = (message: object, socket = sockets.at(-1)!) => socket.write(frame(JSON.stringify(message)));
+
+let state: State, slack: Slack, decided: [number, boolean][];
+const start = () => new Slack({
+  settings, state, describe: describeCall, log: () => {}, api,
+  decide: async (id, approve) => void (state.decide(id, approve ? "approved" : "refused"), decided.push([id, approve])),
+});
+beforeEach(async () => {
+  [calls, sockets, acks, decided, failing] = [[], [], [], [], undefined];
+  server = createServer(async (req, res) => {
+    let body = "";
+    for await (const d of req) body += d;
+    const method = req.url!.slice("/api/".length);
+    calls.push({ method, token: req.headers.authorization!.slice(7), body: JSON.parse(body) });
+    const { port } = server.address() as AddressInfo;
+    const extra = method === "apps.connections.open" ? { url: `ws://127.0.0.1:${port}/link` } : { channel: "D1", ts: `ts${calls.length}` };
+    res.end(JSON.stringify(failing === method ? { ok: false, error: "invalid_auth" } : { ok: true, ...extra }));
+  });
+  server.on("upgrade", (req, socket) => {
+    const accept = createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    socket.on("data", (d: Buffer) => {
+      if ((d[0]! & 15) !== 1) return void socket.end();
+      const mask = d.subarray(2, 6);
+      acks.push(Buffer.from(d.subarray(6, 6 + (d[1]! & 127)).map((b, i) => b ^ mask[i % 4]!)).toString());
+    });
+    socket.on("error", () => {});
+    sockets.push(socket);
+    emit({ type: "hello", num_connections: 1 }, socket);
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  api = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api`;
+  state = new State(":memory:");
+  slack = start();
+  await until(() => sockets.length === 1);
+});
+afterEach(async () => {
+  slack.stop();
+  sockets.forEach((s) => s.destroy());
+  server.closeAllConnections();
+  await new Promise((done) => server.close(done));
+});
+
+const approval = (command = "kubectl get pods", created = 1000) => {
+  state.addApproval({ id: "t1", from: "ana", project: "shop", text: "is <!channel> up?" }, `c${created}`, { tool: "Bash", input: { command } }, "not on your list", created);
+  return state.approvalFor("t1", `c${created}`)!;
+};
+const posts = () => calls.filter((c) => c.method === "chat.postMessage");
+const click = (ts: string, action = "approve", user = "U123") =>
+  emit({ type: "interactive", envelope_id: "e1", payload: { type: "block_actions", user: { id: user }, channel: { id: "D1" }, container: { message_ts: ts }, actions: [{ action_id: action }] } });
+const quiet = () => new Promise((r) => setTimeout(r, 100));
+
+it("asks the owner, takes one click, and removes the buttons", async () => {
+  const a = approval();
+  await slack.ask(a);
+  expect(posts()[0]).toMatchObject({ token: "xoxb-1", body: { channel: "U123" } });
+  const text = JSON.stringify(posts()[0]!.body);
+  expect(text).toContain("kubectl get pods");
+  expect(text).not.toContain("mrkdwn");
+  const { ts } = state.chatMessages()[0]!;
+  click(ts);
+  await until(() => calls.find((c) => c.method === "chat.update"));
+  expect(decided).toEqual([[a.id, true]]);
+  expect(acks.map((x) => JSON.parse(x))).toEqual([{ envelope_id: "e1" }]);
+  expect(calls.at(-1)!.body).toMatchObject({ channel: "D1", ts });
+  expect(JSON.stringify(calls.at(-1)!.body)).toContain("Approved");
+  expect(state.chatMessages()).toEqual([]);
+});
+it("ignores clicks of others", async () => {
+  await slack.ask(approval());
+  click(state.chatMessages()[0]!.ts, "approve", "U999");
+  await quiet();
+  expect(decided).toEqual([]);
+});
+it("an old message cannot approve a later call that got the same number", async () => {
+  const a = approval();
+  await slack.ask(a);
+  const { ts } = state.chatMessages()[0]!;
+  state.dropApprovals("t1");
+  const b = approval("kubectl delete ns staging", 2000);
+  expect(b.id).toBe(a.id);
+  click(ts);
+  await until(() => calls.find((c) => c.method === "chat.update"));
+  expect(decided).toEqual([]);
+  expect(JSON.stringify(calls.at(-1)!.body)).toContain("No longer needed");
+  click("unknown");
+  await until(() => posts().at(-1)!.body.text?.includes("already handled"));
+  expect(decided).toEqual([]);
+});
+it("offers no buttons for what it cannot show", async () => {
+  await slack.ask(approval("psql postgres://app:hunter2hunter2@db/x"));
+  await slack.ask(approval(`echo ${"a".repeat(5000)} && rm x`, 2000));
+  await slack.ask(approval("echo a\u202eb", 3000));
+  const [secret, long, odd] = posts().map((p) => JSON.stringify(p.body));
+  expect(secret).not.toContain("hunter2");
+  for (const p of [secret, long]) expect(p).not.toContain('"actions"');
+  expect(odd).toContain("echo a?b");
+});
+it("connects again when asked to, and after a lost connection", async () => {
+  emit({ type: "disconnect", reason: "refresh_requested" });
+  await until(() => sockets.length === 2);
+  sockets[1]!.destroy();
+  await until(() => sockets.length === 3);
+  await slack.ask(approval());
+  click(state.chatMessages()[0]!.ts, "refuse");
+  await until(() => decided.length === 1);
+  expect(decided[0]![1]).toBe(false);
+});
+it("reports wrong tokens during setup", async () => {
+  failing = "chat.postMessage";
+  await expect(helloSlack(settings, api)).rejects.toThrow(/invalid_auth/);
+  expect(() => checkSlack({ user: "ana", app_token: "xapp-1", bot_token: "xoxb-1" })).toThrow(/member ID/);
+});

@@ -36,12 +36,26 @@ export interface GuardAnswer {
   reason: string;
   updatedInput?: Record<string, unknown>;
 }
+/** Team chat, as a second place to decide about approvals. */
+export interface Chat {
+  ask: (a: Approval) => Promise<void>;
+  /** Updates messages about approvals that are no longer pending. */
+  sync: () => Promise<void>;
+  stop: () => void;
+}
+export interface ChatOptions {
+  state: State;
+  describe: (a: Approval) => string;
+  decide: (id: number, approve: boolean) => Promise<unknown>;
+  log: (line: string) => void;
+}
 export interface DaemonOptions {
   hub: HubClient;
   account: string;
   state: State;
   adapter: Adapter;
   notify: Notify;
+  chat?: (o: ChatOptions) => Chat;
   config?: () => Config;
   now?: () => number;
   log?: (line: string) => void;
@@ -54,7 +68,8 @@ const sleep = (ms: number, signal: AbortSignal) =>
   });
 
 export class Daemon {
-  private readonly o: Required<DaemonOptions>;
+  private readonly o: Required<Omit<DaemonOptions, "chat">>;
+  private readonly chat: Chat | undefined;
   private readonly stopping = new AbortController();
   /** Runs in progress, by their secret id. */
   private readonly runs = new Map<string, ActiveRun>();
@@ -77,6 +92,7 @@ export class Daemon {
   constructor(options: DaemonOptions) {
     this.o = { config: loadConfig, now: Date.now, log: (l) => console.log(new Date().toISOString(), l), ...options };
     const { hub, state, config, now, log } = this.o;
+    this.chat = options.chat?.({ state, describe: describeCall, decide: (id, approve) => this.approve({ id, approve }), log });
     this.files = new Exchange({ hub, state, config, now, log, tell: (...a) => this.tellOnce(...a) });
   }
 
@@ -118,6 +134,7 @@ export class Daemon {
   }
   async stop() {
     this.stopping.abort();
+    this.chat?.stop();
     for (const c of this.busy.values()) c.abort();
     await Promise.allSettled(this.folderQueue.values());
   }
@@ -134,6 +151,7 @@ export class Daemon {
   private async checkEverything() {
     try {
       await this.expireApprovals();
+      void this.chat?.sync().catch(this.chatFailed);
       const me = await this.o.hub.me();
       this.availability = me.availability;
       for (const p of me.projects)
@@ -233,8 +251,11 @@ export class Daemon {
     if (this.told.has(key)) return;
     this.told.add(key);
     this.o.log(`notify: ${title}`);
+    const approval = key.startsWith("approval:") && this.o.state.approval(Number(key.slice("approval:".length)));
+    if (approval) void this.chat?.ask(approval).catch(this.chatFailed);
     if (this.o.config().notifications) this.o.notify(title, body.slice(0, 300));
   }
+  private chatFailed = (e: Error) => this.o.log(`chat: ${e.message}`);
   private other = (t: ThreadSummary) => (t.side === "sender" ? t.to : t.from);
 
   // ---- responders ----
@@ -917,6 +938,7 @@ export class Daemon {
     if (!patterns) throw new Error("This command cannot be allowed for good, because it contains shell syntax. Approve it once instead.");
     this.o.state.decide(p.id, p.approve ? "approved" : "refused");
     await this.carryOut(a, p.approve, "The owner did not want to send it.").catch(this.later);
+    void this.chat?.sync().catch(this.chatFailed);
     for (const pattern of patterns) this.o.state.addAlways(a.project, pattern);
     if (isThread(a)) void this.check(a.thread).catch((e) => this.o.log(`check: ${(e as Error).message}`));
     return { approval: a, patterns };
