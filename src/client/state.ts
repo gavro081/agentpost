@@ -4,7 +4,7 @@ import type { ToolCall } from "./guard.ts";
 
 const SCHEMA = `
 CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE sessions (thread TEXT PRIMARY KEY, session TEXT NOT NULL, folder TEXT NOT NULL, handled INTEGER NOT NULL);
+CREATE TABLE sessions (thread TEXT PRIMARY KEY, session TEXT NOT NULL, folder TEXT NOT NULL, handled INTEGER NOT NULL, paused INTEGER NOT NULL);
 CREATE TABLE runs (
   id INTEGER PRIMARY KEY, thread TEXT NOT NULL, sender TEXT NOT NULL, project TEXT NOT NULL, model TEXT NOT NULL,
   resumed INTEGER NOT NULL, started INTEGER NOT NULL, seconds REAL, outcome TEXT,
@@ -18,7 +18,7 @@ CREATE TABLE approvals (
 CREATE TABLE always (project TEXT NOT NULL, pattern TEXT NOT NULL, PRIMARY KEY (project, pattern));
 CREATE TABLE sent (thread TEXT PRIMARY KEY, folder TEXT NOT NULL);
 CREATE TABLE shown (thread TEXT PRIMARY KEY, updated INTEGER NOT NULL);
-CREATE TABLE breadcrumbs (session TEXT PRIMARY KEY, folder TEXT NOT NULL, branch TEXT, prompt TEXT NOT NULL, at INTEGER NOT NULL);
+CREATE TABLE breadcrumbs (session TEXT PRIMARY KEY, project TEXT NOT NULL, folder TEXT NOT NULL, branch TEXT, prompt TEXT NOT NULL, at INTEGER NOT NULL);
 `;
 const MIGRATIONS = [SCHEMA];
 
@@ -72,14 +72,15 @@ export class State {
   }
 
   // ---- responder conversations ----
-  session(thread: string): { session: string; folder: string; handled: number } | undefined {
-    return this.one("SELECT session, folder, handled FROM sessions WHERE thread = ?", thread) as never;
+  session(thread: string): { session: string; folder: string; handled: number; paused: boolean } | undefined {
+    const row = this.one("SELECT session, folder, handled, paused FROM sessions WHERE thread = ?", thread);
+    return row && ({ ...row, paused: row.paused === 1 } as never);
   }
-  /** `handled` is the number of messages the conversation has already been given. */
-  saveSession(thread: string, session: string, folder: string, handled: number) {
+  /** `handled` is the number of messages the conversation has been given. `paused` means it stopped at a call. */
+  saveSession(thread: string, session: string, folder: string, handled: number, paused: boolean) {
     this.run(
-      "INSERT INTO sessions VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET session = excluded.session, folder = excluded.folder, handled = excluded.handled",
-      thread, session, folder, handled);
+      "INSERT INTO sessions VALUES (?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET session = excluded.session, folder = excluded.folder, handled = excluded.handled, paused = excluded.paused",
+      thread, session, folder, handled, paused ? 1 : 0);
   }
   forgetSession(thread: string) {
     this.run("DELETE FROM sessions WHERE thread = ?", thread);
@@ -94,9 +95,9 @@ export class State {
   endRun(id: number, outcome: string, seconds: number, u: Usage) {
     this.run("UPDATE runs SET outcome = ?, seconds = ?, input = ?, cached = ?, output = ? WHERE id = ?", outcome, seconds, u.input, u.cached, u.output, id);
   }
-  /** Continuing after an approval is not a new run. */
+  /** Continuing after an approval is not a new run, and one stopped by the plan's limit did no work. */
   runsSince(time: number): number {
-    return this.one("SELECT count(*) AS n FROM runs WHERE started >= ? AND resumed = 0", time)!.n;
+    return this.one("SELECT count(*) AS n FROM runs WHERE started >= ? AND resumed = 0 AND outcome IS NOT 'limit'", time)!.n;
   }
 
   // ---- approvals ----
@@ -118,8 +119,9 @@ export class State {
   decide(id: number, status: "approved" | "refused" | "expired"): boolean {
     return this.run("UPDATE approvals SET status = ? WHERE id = ? AND status = 'pending'", status, id).changes === 1;
   }
-  dropApprovals(thread: string) {
-    this.run("DELETE FROM approvals WHERE thread = ? AND status = 'pending'", thread);
+  /** Withdraws what is still pending for a thread, except the call the run is paused at. */
+  dropApprovals(thread: string, except = "") {
+    this.run("DELETE FROM approvals WHERE thread = ? AND status = 'pending' AND call != ?", thread, except);
   }
   always(project: string): string[] {
     return this.all("SELECT pattern FROM always WHERE project = ?", project).map((r) => r.pattern);
@@ -149,12 +151,12 @@ export class State {
   }
 
   // ---- breadcrumbs ----
-  addBreadcrumb(b: { session: string; folder: string; branch: string | undefined; prompt: string }, now: number) {
-    this.run("INSERT OR REPLACE INTO breadcrumbs VALUES (?, ?, ?, ?, ?)", b.session, b.folder, b.branch ?? null, b.prompt, now);
+  addBreadcrumb(b: { session: string; project: string; folder: string; branch: string | undefined; prompt: string }, now: number) {
+    this.run("INSERT OR REPLACE INTO breadcrumbs VALUES (?, ?, ?, ?, ?, ?)", b.session, b.project, b.folder, b.branch ?? null, b.prompt, now);
     this.run("DELETE FROM breadcrumbs WHERE at < ?", now - 7 * 24 * 3600 * 1000);
   }
-  breadcrumbs(since: number): { folder: string; branch: string | null; prompt: string; at: number }[] {
-    return this.all("SELECT folder, branch, prompt, at FROM breadcrumbs WHERE at >= ? ORDER BY at DESC LIMIT 5", since) as never;
+  breadcrumbs(project: string, since: number): { folder: string; branch: string | null; prompt: string; at: number }[] {
+    return this.all("SELECT folder, branch, prompt, at FROM breadcrumbs WHERE project = ? AND at >= ? ORDER BY at DESC LIMIT 5", project, since) as never;
   }
 }
 

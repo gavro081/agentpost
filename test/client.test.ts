@@ -23,10 +23,12 @@ interface Person {
   state: State;
   folder: string;
   runs: RunRequest[];
+  claims?: number;
   notices: string[];
   config: Config;
   script: Script;
   guardWorks: boolean;
+  version: string;
 }
 
 let app: FastifyInstance, admin: Admin, url: string, root: string;
@@ -38,13 +40,13 @@ async function person(name: string, project = "shop", device = "laptop"): Promis
   mkdirSync(folder, { recursive: true });
   execFileSync("git", ["init", "-q"], { cwd: folder });
   writeFileSync(join(folder, ".agentpost.toml"), `project = "${project}"\n`);
-  const p = { folder, runs: [], notices: [], guardWorks: true, state: new State(":memory:") } as unknown as Person;
+  const p = { folder, runs: [], notices: [], guardWorks: true, version: "1", state: new State(":memory:") } as unknown as Person;
   p.config = Config.parse({ projects: { [project]: { folders: [folder] } } });
   p.script = async (r, d) => void (await d.handle("respond", { run: r.run, move: "answer", text: "42", evidence: "a.ts:1" }));
   let sessions = 0;
   const adapter: Adapter = {
     name: "scripted",
-    version: async () => "1",
+    version: async () => p.version,
     run: async (r) => {
       if (r.system.includes("automatic check")) {
         const g = p.guardWorks ? ((await p.daemon.handle("guard", { run: r.run, call: "t", tool: "Read", input: { file_path: ".env" } })) as GuardAnswer) : undefined;
@@ -79,7 +81,7 @@ const settled = (p: Person, id: string, status: string) =>
 /** An agent that wants to run one command and then answers with what the guard said. */
 const wants = (command: string): Script => async (r, d) => {
   const g = (await d.handle("guard", { run: r.run, call: "call-1", tool: "Bash", input: { command } })) as GuardAnswer;
-  if (g.decision === "defer") return { outcome: "paused" };
+  if (g.decision === "defer") return { outcome: "paused", pausedAt: "call-1" };
   await d.handle("respond", { run: r.run, move: g.decision === "allow" ? "answer" : "decline", text: g.reason, evidence: "x" });
 };
 
@@ -231,6 +233,78 @@ describe("approvals", () => {
     const ben = await person("ben");
     expect(await ben.daemon.handle("guard", { run: "guess", call: "1", tool: "Read", input: {} })).toMatchObject({ decision: "deny" });
     await expect(ben.daemon.handle("respond", { run: "guess", move: "answer", text: "x" })).rejects.toThrow(/not known/);
+  });
+});
+
+describe("review findings", () => {
+  it("a device that loses the claim does not keep asking", async () => {
+    const [ana, ben, ben2] = [await person("ana"), await person("ben"), await person("ben", "shop", "desktop")];
+    for (const p of [ben, ben2]) {
+      p.claims = 0;
+      const hub = (p.daemon as any).o.hub;
+      const claim = hub.claim;
+      hub.claim = (id: string) => { p.claims!++; return claim(id); };
+      p.script = wants("kubectl get pods");
+    }
+    await ask(ana, "ben", "x", { wait: 0.6 });
+    expect(ben.claims! + ben2.claims!).toBeLessThan(8);
+  });
+  it("only the call the run is paused at needs a decision", async () => {
+    const [ana, ben] = [await person("ana"), await person("ben")];
+    const guard = (r: RunRequest, d: Daemon, call: string) => d.handle("guard", { run: r.run, call, tool: "Bash", input: { command: `kubectl ${call}` } });
+    ben.script = async (r, d) => { await guard(r, d, "one"); await guard(r, d, "two"); return { outcome: "paused", pausedAt: "one" }; };
+    const { thread } = await ask(ana, "ben", "x", { wait: 0 });
+    await until(() => ben.notices.length > 0);
+    expect(ben.state.pending().map((a) => a.call)).toEqual(["one"]);
+    // It ends with a question instead, so nothing is left to approve and the reply starts a run.
+    ben.script = async (r, d) => { await guard(r, d, "three"); await d.handle("respond", { run: r.run, move: "clarify", text: "which?" }); };
+    await ben.daemon.handle("approve", { id: ben.state.pending()[0]!.id, approve: true });
+    await until(async () => (await read(ana, thread.id)).messages.length === 2 && ben.state.pending().length === 0);
+    ben.script = async (r, d) => void (await d.handle("respond", { run: r.run, move: "answer", text: "ok", evidence: "x" }));
+    await ana.daemon.handle("respond", { id: thread.id, move: "reply", text: "that one" });
+    await settled(ana, thread.id, "answered");
+  });
+  it("the daily limit and hold also apply to what is already queued", async () => {
+    const [ana, ben] = [await person("ana"), await person("ben")];
+    ben.config.runs_per_day = 1;
+    await Promise.all(["a", "b", "c"].map((q) => ask(ana, "ben", q, { wait: 0.4 })));
+    expect(ben.runs).toHaveLength(1);
+  });
+  it("a continued conversation gets everything it missed", async () => {
+    const [ana, ben] = [await person("ana"), await person("ben")];
+    ben.script = async (r, d) => void (await d.handle("respond", { run: r.run, move: "escalate", text: "you decide" }));
+    const { thread } = await ask(ana, "ben", "restart it");
+    ben.script = async (r, d) => void (await d.handle("respond", { run: r.run, move: "answer", text: "done", evidence: "x" }));
+    await ben.daemon.handle("respond", { id: thread.id, move: "counter", text: "worker 7 instead", by: "human" });
+    await ana.daemon.handle("respond", { id: thread.id, move: "accept", text: "ok" });
+    await settled(ana, thread.id, "answered");
+    expect(ben.runs[1]!.prompt).toMatch(/worker 7 instead[^]*ok[^]*They accepted/);
+  });
+  it("the guard is proven again after the agent was updated", async () => {
+    const [ana, ben] = [await person("ana"), await person("ben")];
+    await ask(ana, "ben", "one");
+    ben.version = "2";
+    ben.guardWorks = false;
+    await ask(ana, "ben", "two", { wait: 0.3 });
+    expect(ben.runs).toHaveLength(1);
+  });
+  it("a responder sees nothing from other projects or threads", async () => {
+    admin.createProject("private");
+    admin.addMember("private", "ben");
+    const [ana, ben] = [await person("ana"), await person("ben")];
+    ben.config.projects.private = { folders: ["/private"] };
+    await ben.daemon.handle("next_turn", { cwd: "/private", session: "p", prompt: "hidden plan" });
+    await ben.daemon.handle("next_turn", { cwd: ben.folder, session: "s", prompt: "visible work" });
+    const other = await ask(ben, "ana", "unrelated", { wait: 0 });
+    let result: unknown;
+    ben.script = async (r, d) => {
+      result = await d.handle("read_thread", { run: r.run, id: other.thread.id }).catch((e) => e.message);
+      await d.handle("respond", { run: r.run, move: "answer", text: "ok", evidence: "x" });
+    };
+    await ask(ana, "ben", "x");
+    expect(result).toMatch(/only read the thread/);
+    expect(ben.runs[0]!.prompt).toContain("visible work");
+    expect(ben.runs[0]!.prompt).not.toContain("hidden plan");
   });
 });
 

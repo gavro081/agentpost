@@ -6,11 +6,11 @@ import { join, resolve } from "node:path";
 import type { Availability, MoveInput, SendInput, Thread, ThreadSummary } from "../shared/api.ts";
 import type { Adapter, RunRequest } from "./adapters/adapter.ts";
 import { forProject, git, inside, loadConfig, projectOf, repoName, type Config } from "./config.ts";
-import { exactPatterns, judge, type ToolCall } from "./guard.ts";
+import { exactPatterns, judge, skipSecrets, targetOf, type ToolCall } from "./guard.ts";
 import { HubRefusal, type HubClient } from "./hub.ts";
 import type { Notify } from "./notify.ts";
 import { answerPrompt, continuePrompt, describeThread, systemPrompt } from "./prompts.ts";
-import { findSecret } from "./secrets.ts";
+import { findSecret, looksSecretPath } from "./secrets.ts";
 import type { State } from "./state.ts";
 
 const CHECK_MS = 60_000;
@@ -57,8 +57,9 @@ export class Daemon {
   private readonly waiters = new Map<string, Set<(t: Thread) => void>>();
   private readonly told = new Set<string>();
   private readonly retryAt = new Map<string, number>();
-  private guardProof: Promise<string | undefined> | undefined;
-  private availability: Availability = "available";
+  private guardProof: { version: string; result: Promise<string | undefined> } | undefined;
+  /** Unknown until the hub has told us, and then nobody is started. */
+  private availability: Availability | undefined;
   private connected = false;
 
   constructor(options: DaemonOptions) {
@@ -71,9 +72,11 @@ export class Daemon {
   async run() {
     const timer = setInterval(() => void this.checkAll(), CHECK_MS);
     let wait = 1000;
+    // Event numbers only mean something for one hub and account.
+    const lastEvent = `last_event:${this.o.account}@${this.o.hub.base}`;
     while (!this.stopping.signal.aborted) {
       try {
-        const after = Number(this.o.state.get("last_event") ?? 0);
+        const after = Number(this.o.state.get(lastEvent) ?? 0);
         const events = this.o.hub.events(after, this.stopping.signal, () => {
           this.connected = true;
           wait = 1000;
@@ -82,7 +85,7 @@ export class Daemon {
         });
         for await (const e of events) {
           await this.check(e.thread);
-          this.o.state.set("last_event", String(e.id));
+          this.o.state.set(lastEvent, String(e.id));
         }
       } catch (e) {
         if (!this.stopping.signal.aborted) this.o.log(`connection: ${(e as Error).message}`);
@@ -170,16 +173,14 @@ export class Daemon {
     if (this.o.state.pending().some((a) => a.thread === t.id)) return void this.renew(t.id, "waiting for approval");
     if ((this.retryAt.get(t.id) ?? 0) > this.o.now()) return;
     const key = `${t.id}:${t.messages.length}`;
+    if (this.availability === undefined) return;
     if (this.availability !== "available") {
       if (this.availability === "notify") this.tellOnce(key, `Question from ${t.from}`, `${lastText(t)}\nagentpost thread ${short(t.id)}`);
       return;
     }
     const config = this.o.config();
     const session = this.o.state.session(t.id);
-    const afterApproval = session !== undefined && session.handled >= t.messages.length;
-    const midnight = new Date(this.o.now()).setHours(0, 0, 0, 0);
-    if (!afterApproval && this.o.state.runsSince(midnight) >= config.runs_per_day)
-      return this.tellOnce(`cap:${midnight}`, "Daily responder limit reached", "New questions wait until tomorrow. See runs_per_day in config.toml.");
+    if (!session?.paused && this.capReached()) return;
     const { folders } = forProject(config, t.project);
     const folder = session?.folder ?? folders.find((f) => repoName(f) === t.repo) ?? folders[0];
     if (!folder)
@@ -189,7 +190,10 @@ export class Daemon {
     this.busy.set(t.id, cancel);
     // One responder per folder at a time; the others queue.
     const previous = this.folderQueue.get(folder) ?? Promise.resolve();
-    const next = previous.then(() => this.respond(t.id, folder, cancel.signal)).catch((e) => this.o.log(`responder: ${(e as Error).stack}`))
+    const next = previous.then(() => this.respond(t.id, folder, cancel.signal)).catch((e) => {
+        this.retryAt.set(t.id, this.o.now() + 30_000);
+        this.o.log(`responder: ${(e as Error).stack}`);
+      })
       .finally(() => {
         this.busy.delete(t.id);
         if (this.folderQueue.get(folder) === next) this.folderQueue.delete(folder);
@@ -199,6 +203,13 @@ export class Daemon {
     this.folderQueue.set(folder, next);
   }
 
+  private capReached(): boolean {
+    const midnight = new Date(this.o.now()).setHours(0, 0, 0, 0);
+    if (this.o.state.runsSince(midnight) < this.o.config().runs_per_day) return false;
+    this.tellOnce(`cap:${midnight}`, "Daily responder limit reached", "New questions wait until tomorrow. See runs_per_day in config.toml.");
+    return true;
+  }
+
   private async respond(id: string, folder: string, cancelled: AbortSignal) {
     if (cancelled.aborted) return;
     const problem = await this.proveGuard();
@@ -206,12 +217,19 @@ export class Daemon {
       this.retryAt.set(id, this.o.now() + 10 * 60_000);
       return this.tellOnce(`guard:${problem}`, "Responders are switched off", problem);
     }
-    if (cancelled.aborted || !(await this.o.hub.claim(id))) return;
+    if (cancelled.aborted) return;
+    if (!(await this.o.hub.claim(id))) {
+      // Another device has it, possibly for hours while it waits for an approval.
+      this.retryAt.set(id, this.o.now() + CHECK_MS);
+      return;
+    }
     const t = await this.o.hub.thread(id);
     const config = forProject(this.o.config(), t.project);
     const { responder } = config;
     const session = this.o.state.session(id);
-    const afterApproval = session !== undefined && session.handled >= t.messages.length;
+    const afterApproval = session?.paused === true;
+    // Things may have changed while this was queued.
+    if (this.availability !== "available" || (!afterApproval && this.capReached())) return;
 
     const run = randomUUID();
     const signal = AbortSignal.any([cancelled, AbortSignal.timeout(RUN_LIMIT_MS)]);
@@ -229,7 +247,7 @@ export class Daemon {
         ...(responder.mcp_config && { mcpConfig: resolve(responder.mcp_config) }),
         ...(session && { session: session.session }),
         ...(!afterApproval && {
-          prompt: session ? continuePrompt(t) : answerPrompt(t, folder, git(folder, "branch", "--show-current"), this.o.state.breadcrumbs(started - BREADCRUMB_MS)),
+          prompt: session ? continuePrompt(t, session.handled) : answerPrompt(t, folder, git(folder, "branch", "--show-current"), this.o.state.breadcrumbs(t.project, started - BREADCRUMB_MS)),
         }),
       })
       .finally(() => {
@@ -240,9 +258,14 @@ export class Daemon {
     this.o.log(`responder for ${short(id)}: ${result.outcome}${result.outcome === "error" ? ` (${result.detail.slice(0, 300)})` : ""}`);
     if (cancelled.aborted) return;
     // After a limit the same turn is tried again later, so it does not count as handled.
-    if (result.session && result.outcome !== "limit") this.o.state.saveSession(id, result.session, folder, t.messages.length);
-
-    if (result.outcome === "paused") return this.renew(id, "waiting for approval");
+    if (result.session && result.outcome !== "limit") this.o.state.saveSession(id, result.session, folder, t.messages.length, result.outcome === "paused");
+    // Only the call it is paused at can be approved. Others are made again, as new calls.
+    this.o.state.dropApprovals(id, result.outcome === "paused" ? result.pausedAt : "");
+    if (result.outcome === "paused") {
+      for (const a of this.o.state.pending())
+        if (a.thread === id) this.tellOnce(`approval:${a.id}`, `Approve for ${a.sender}?`, `${describeCall(a)}\nagentpost approve ${a.id}`);
+      return this.renew(id, "waiting for approval");
+    }
     if (result.outcome === "limit") {
       // Not a failure: the message waits until the owner's plan allows more.
       this.retryAt.set(id, Math.max(result.retryAt ?? 0, this.o.now() + 10 * 60_000));
@@ -270,17 +293,18 @@ export class Daemon {
   // ---- the guard ----
 
   /** Before any real run, checks that a call is really stopped, and refused when the guard is broken. */
-  private proveGuard(): Promise<string | undefined> {
-    this.guardProof ??= this.testGuard().catch((e) => `The guard test failed: ${(e as Error).message}`);
+  private async proveGuard(): Promise<string | undefined> {
+    // Agents update themselves while this program keeps running.
+    const version = await this.o.adapter.version();
+    if (this.guardProof?.version !== version)
+      this.guardProof = { version, result: this.testGuard(version).catch((e) => `The guard test failed: ${(e as Error).message}`) };
     const proof = this.guardProof;
-    void proof.then((problem) => {
-      if (problem && this.guardProof === proof) this.guardProof = undefined;
-    });
-    return proof;
+    const problem = await proof.result;
+    if (problem && this.guardProof === proof) this.guardProof = undefined;
+    return problem;
   }
-  private async testGuard(): Promise<string | undefined> {
+  private async testGuard(version: string): Promise<string | undefined> {
     const { adapter, state } = this.o;
-    const version = await adapter.version();
     const key = `guard:${adapter.name}`;
     if (state.get(key) === version) return undefined;
     this.o.log(`testing the guard for ${adapter.name} ${version}`);
@@ -323,18 +347,18 @@ export class Daemon {
     if (known && known.status !== "pending") {
       // What runs must be exactly what the owner saw.
       if (known.tool !== p.tool || JSON.stringify(known.input) !== input) return { decision: "deny", reason: "This differs from the call that was approved." };
-      if (known.status === "approved") return { decision: "allow", reason: "approved by the owner" };
+      if (known.status === "approved") {
+        // Approving a search elsewhere does not mean printing the secrets found there.
+        const skip = p.tool === "Grep" && !looksSecretPath(targetOf(p.input.path, folder));
+        return { decision: "allow", reason: "approved by the owner", ...(skip && { updatedInput: skipSecrets(p.input) }) };
+      }
       return { decision: "deny", reason: known.status === "expired" ? "The owner did not answer in time." : "The owner refused this action." };
     }
     const lists = forProject(this.o.config(), project);
     const verdict = judge(p, { folder, allow: [...lists.allow, ...this.o.state.always(project)], ask: lists.ask });
     if (verdict.decision === "redirect") return { decision: "deny", reason: verdict.reason };
     if (verdict.decision === "allow") return verdict;
-    if (!known) {
-      this.o.state.addApproval(thread, p.call, p, verdict.reason, this.o.now());
-      const { id } = this.o.state.approvalFor(thread.id, p.call)!;
-      this.tellOnce(`approval:${id}`, `Approve for ${thread.from}?`, `${describeCall(p)}\nagentpost approve ${id}`);
-    }
+    if (!known) this.o.state.addApproval(thread, p.call, p, verdict.reason, this.o.now());
     return { decision: "defer", reason: verdict.reason };
   }
 
@@ -381,8 +405,16 @@ export class Daemon {
 
   /** Ids can be shortened, as in git. */
   private async findThread(id: string | undefined, run?: string): Promise<Thread> {
-    const own = run ? this.runs.get(run)?.thread.id : undefined;
-    const wanted = id ?? own;
+    if (run) {
+      // A responder works for the sender, so it may only see this conversation and the ones linked to it.
+      const own = this.runs.get(run)?.thread;
+      if (!own) throw new Error("This run is not known to agentpost.");
+      if (id === undefined || own.id.startsWith(id)) return this.o.hub.thread(own.id);
+      const linked = (await this.o.hub.threads(own.project, true)).find((t) => t.id.startsWith(id) && (t.parent === own.id || t.id === own.parent));
+      if (!linked) throw new Error("You can only read the thread you are handling and the ones linked to it.");
+      return this.o.hub.thread(linked.id);
+    }
+    const wanted = id;
     if (!wanted) throw new Error("Which thread? Give its id.");
     if (wanted.length >= 36) return this.o.hub.thread(wanted);
     if (wanted.length < 4) throw new Error("Give at least 4 characters of the thread id.");
@@ -478,7 +510,7 @@ export class Daemon {
     if (!project) return "";
     const prompt = p.prompt.replace(/\s+/g, " ").trim().slice(0, 200);
     this.o.state.addBreadcrumb(
-      { session: p.session, folder: p.cwd, branch: git(p.cwd, "branch", "--show-current"), prompt: findSecret(p.prompt) ? "(hidden: contains a secret)" : prompt },
+      { session: p.session, project, folder: p.cwd, branch: git(p.cwd, "branch", "--show-current"), prompt: findSecret(p.prompt) ? "(hidden: contains a secret)" : prompt },
       this.o.now());
     const repo = repoName(p.cwd);
     const mine = (await this.news(project)).filter((t) => {
@@ -504,7 +536,7 @@ export class Daemon {
     const a = this.o.state.approval(p.id);
     if (!a) throw new Error(`There is no approval ${p.id}.`);
     if (a.status !== "pending") throw new Error(`Approval ${p.id} was already ${a.status}.`);
-    const patterns = p.approve && p.always ? (typeof p.always === "string" ? [p.always] : exactPatterns(a)) : [];
+    const patterns = p.approve && p.always ? (typeof p.always === "string" ? [p.always] : exactPatterns(a, this.o.state.session(a.thread)?.folder ?? "/")) : [];
     if (!patterns) throw new Error("This command cannot be allowed for good, because it contains shell syntax. Approve it once instead.");
     this.o.state.decide(p.id, p.approve ? "approved" : "refused");
     for (const pattern of patterns) this.o.state.addAlways(a.project, pattern);
@@ -518,4 +550,4 @@ const stillRunning = (t: ThreadSummary) => t.state.status === "open" && t.state.
 const lastText = (t: Thread) => t.messages.at(-1)?.text ?? t.text;
 export const short = (id: string) => id.slice(0, 8);
 export const describeCall = (c: ToolCall) =>
-  c.tool === "Bash" ? String(c.input.command) : `${c.tool} ${String(c.input.file_path ?? c.input.path ?? JSON.stringify(c.input))}`;
+  c.tool === "Bash" ? String(c.input.command) : c.tool === "Read" ? `Read ${String(c.input.file_path)}` : `${c.tool} ${JSON.stringify(c.input)}`;

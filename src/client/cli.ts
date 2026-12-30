@@ -99,8 +99,9 @@ async function main() {
       const me = await rpc<{ me: Me }>("status").then((s) => s.me);
       const project = values.project ?? projectOf(folder, loadConfig()) ?? (me.projects.length === 1 ? me.projects[0]!.name : undefined);
       if (!project) throw new Error(`Which project? Use --project with one of: ${me.projects.map((p) => p.name).join(", ") || "(you are in none yet)"}`);
-      if (!me.projects.some((p) => p.name.toLowerCase() === project.toLowerCase())) throw new Error(`You are not in a project called "${project}".`);
-      addFolder(project, folder);
+      const known = me.projects.find((p) => p.name.toLowerCase() === project.toLowerCase());
+      if (!known) throw new Error(`You are not in a project called "${project}".`);
+      addFolder(known.name, folder);
       return console.log(`Your responder can now answer questions about ${project} from ${folder}.`);
     }
     case "setup":

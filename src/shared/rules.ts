@@ -5,6 +5,8 @@ export const LIMITS = {
   /** Agent messages per family of linked threads, the opening message included. */
   messages: 6,
   clarifies: 2,
+  /** New threads one person's agents may open with the same teammate, so the limits above cannot be avoided. */
+  threadsPerHour: 10,
   /** How long a thread may wait on an agent, and on a person. */
   agentWaitMs: 24 * 60 * 60 * 1000,
   humanWaitMs: 72 * 60 * 60 * 1000,
