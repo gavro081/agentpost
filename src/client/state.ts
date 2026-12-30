@@ -190,6 +190,18 @@ export class State {
     this.run(`DELETE FROM approvals WHERE status = 'pending' AND tool NOT IN ('start', 'get_file', 'attach')
       AND thread NOT IN (SELECT thread FROM sessions WHERE paused = 1)`);
   }
+  /** Allows the unlisted commands of one thread, until it has another message or the time is over. */
+  allowThread(thread: string, messages: number, until: number) {
+    this.set(`thread_ok:${thread}`, JSON.stringify({ messages, until }));
+  }
+  isThreadAllowed(thread: string, messages: number, now: number): boolean {
+    const saved = this.get(`thread_ok:${thread}`);
+    const ok = saved && (JSON.parse(saved) as { messages: number; until: number });
+    return !!ok && ok.messages === messages && now < ok.until;
+  }
+  endThreadOk(thread: string) {
+    this.delete(`thread_ok:${thread}`);
+  }
   addChatMessage(m: ChatMessage) {
     this.run("INSERT OR REPLACE INTO chat_messages (ts, channel, approval, created, title) VALUES (?, ?, ?, ?, ?)", m.ts, m.channel, m.approval, m.created, m.title);
   }

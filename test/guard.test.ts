@@ -1,12 +1,13 @@
 import { execFileSync, execSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { exactPatterns, judge, matches, splitCommand } from "../src/client/guard.ts";
 import { findSecret, looksSecretPath } from "../src/client/secrets.ts";
 
-const root = mkdtempSync(join(tmpdir(), "agentpost-guard-"));
+// On macOS the temporary folder is itself behind a link.
+const root = realpathSync(mkdtempSync(join(tmpdir(), "agentpost-guard-")));
 const folder = join(root, "shop");
 mkdirSync(join(folder, "src"), { recursive: true });
 writeFileSync(join(folder, ".env"), "SECRETVALUE=1\n");
@@ -74,6 +75,14 @@ describe("commands", () => {
     expect(output("git show HEAD:src/a.ts")).toBe("code\n");
     expect(output("git blame src/a.ts")).toContain("code");
   });
+  it("sizes, but only of this folder", () => {
+    for (const c of ["du", "du -sh", `du -sh ${folder}`, `du -d 1 -h ${folder}`, "du -h -d1 src", "du --max-depth=1 .", "du -sh -- src", "du -sh src && git status"])
+      expect(bash(c), c).toBe("allow");
+    for (const c of ["du -sh ..", "du -sh /", "du -sh link.txt", `du -sh ${folder}/../`, `du -sh ${folder}-other`, "du -L .", "du -shL .", "du --files0-from=x", "du -X x", "du -d", "du -sh .env", "du -sh -- -L/../..", "/tmp/du -sh", "du -sh && make x"])
+      expect(bash(c), c).toBe("ask");
+    expect(judge({ tool: "Bash", input: { command: "du -sh" } }, { ...rules, ask: ["du **"] }).decision).toBe("ask");
+    expect(exactPatterns({ tool: "Bash", input: { command: "du -sh && kubectl get pods" } }, folder)).toEqual(["kubectl get pods"]);
+  });
   it("the always-ask list is hard to miss", () => {
     const strict = { folder, allow: ["kubectl **"], ask: ["kubectl delete *"] };
     for (const c of ["kubectl delete --all", "kubectl -n prod delete x", "/usr/bin/kubectl delete x", "kubectl delete", "kubectl get x && kubectl delete y"])
@@ -99,6 +108,25 @@ describe("commands", () => {
 });
 
 describe("files", () => {
+  it("reads the saved output of its own run, and of no other", () => {
+    const sessions = join(root, "sessions");
+    for (const s of ["mine", "other"]) {
+      mkdirSync(join(sessions, s, "tool-results"), { recursive: true });
+      writeFileSync(join(sessions, s, "tool-results/a.txt"), "x");
+    }
+    const output = join(sessions, "mine/tool-results");
+    symlinkSync(join(sessions, "other/tool-results/a.txt"), join(output, "link.txt"));
+    const read = (tool: string, input: object, rest = {}) => judge({ tool, input: input as Record<string, unknown> }, { ...rules, output, ...rest }).decision;
+    expect(read("Read", { file_path: join(output, "a.txt") })).toBe("allow");
+    expect(read("Grep", { pattern: "x", path: join(output, "a.txt") })).toBe("allow");
+    for (const f of [join(sessions, "other/tool-results/a.txt"), join(output, "../../other/tool-results/a.txt"), join(output, "link.txt"), join(sessions, "mine.jsonl"), join(sessions, "mine"), join(output, ".env")]) {
+      expect(read("Read", { file_path: f }), f).toBe("ask");
+      expect(read("Grep", { pattern: "x", path: f }), f).toBe("ask");
+    }
+    expect(read("Write", { file_path: join(output, "a.txt") }, { workspace: folder })).toBe("ask");
+    expect(read("Read", { file_path: join(output, "a.txt") }, { ask: ["Read"] })).toBe("ask");
+    expect(decide("Read", { file_path: join(output, "a.txt") })).toBe("ask");
+  });
   it("reads project files, and asks for secrets, links out and other folders", () => {
     expect(decide("Read", { file_path: join(folder, "src/a.ts") })).toBe("allow");
     for (const f of [".env", "harmless.txt", "link.txt", "../outside.txt", "/etc/passwd", "new/../../outside.txt"])

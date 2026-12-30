@@ -119,6 +119,52 @@ describe("approvals", () => {
     expect((await ask(ana, "ben", "two")).thread.status).toBe("answered");
     expect(ben.state.pending()).toHaveLength(0);
   });
+  it("for the whole thread means no more questions until the answer", async () => {
+    const [ana, ben] = [await person("ana"), await person("ben")];
+    ben.config.approvals.ask = ["kubectl delete **"];
+    const said: Record<string, string> = {};
+    const guard = async (r: RunRequest, d: Daemon, call: string, tool = "Bash", input: object = { command: call }) =>
+      (said[call] = ((await d.handle("guard", { run: r.run, call, tool, input })) as { decision: string }).decision);
+    ben.script = async (r, d) => {
+      if ((await guard(r, d, "kubectl get pods")) === "defer") return { outcome: "paused", pausedAt: "kubectl get pods" };
+      await guard(r, d, "kubectl get nodes");
+      await guard(r, d, "kubectl delete x");
+      await guard(r, d, "kubectl get $X");
+      await guard(r, d, "secret", "Read", { file_path: ".env" });
+      await guard(r, d, "outside", "Read", { file_path: "/etc/hosts" });
+      await d.handle("respond", { run: r.run, move: "clarify", text: "which one?" });
+      await guard(r, d, "kubectl get services");
+    };
+    const { thread } = await ask(ana, "ben", "is it up?", { wait: 0 });
+    const a = await until(() => ben.state.pending()[0]);
+    await ben.daemon.handle("approve", { id: a.id, approve: true, thread: true });
+    await until(() => said["kubectl get services"]);
+    expect(said).toEqual({
+      "kubectl get pods": "allow", "kubectl get nodes": "allow", "kubectl delete x": "defer", "kubectl get $X": "defer",
+      secret: "defer", outside: "defer", "kubectl get services": "defer",
+    });
+    await until(() => ben.state.pending().length === 0);
+    // What the teammate writes next is a new question.
+    ben.script = wants("kubectl get ingress");
+    await ana.daemon.handle("respond", { id: thread.id, move: "reply", text: "the blue one" });
+    expect((await until(() => ben.state.pending()[0])).input).toEqual({ command: "kubectl get ingress" });
+  });
+  it("an OK for a thread ends in time, and does not exist for files or refusals", async () => {
+    const [ana, ben] = [await person("ana"), await person("ben")];
+    ben.script = wants("kubectl get pods");
+    const { thread } = await ask(ana, "ben", "x", { wait: 0 });
+    const a = await until(() => ben.state.pending()[0]);
+    await expect(ben.daemon.handle("approve", { id: a.id, approve: false, thread: true })).rejects.toThrow(/--thread/);
+    await expect(ben.daemon.handle("approve", { id: a.id, approve: true, thread: true, always: true })).rejects.toThrow(/--thread/);
+    ben.state.addApproval({ id: "file:1", from: "ana", project: "shop", text: "x" }, "c", { tool: "get_file", input: {} }, "r", Date.now());
+    const file = ben.state.pending().find((p) => p.tool === "get_file")!;
+    await expect(ben.daemon.handle("approve", { id: file.id, approve: true, thread: true })).rejects.toThrow(/--thread/);
+    ben.state.allowThread(thread.id, 1, 1000);
+    expect([999, 1000].map((now) => ben.state.isThreadAllowed(thread.id, 1, now))).toEqual([true, false]);
+    expect(ben.state.isThreadAllowed(thread.id, 2, 999)).toBe(false);
+    await ana.daemon.handle("close", { id: thread.id });
+    await until(() => !ben.state.isThreadAllowed(thread.id, 1, 999));
+  });
   it("closing the thread withdraws the approval", async () => {
     const [ana, ben] = [await person("ana"), await person("ben")];
     ben.script = wants("kubectl get pods");

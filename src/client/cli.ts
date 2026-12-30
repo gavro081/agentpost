@@ -33,6 +33,7 @@ Day to day
   status                              open threads and approvals
   thread <id>                         a whole conversation
   approve [id] [--always [pattern]]   allow a waiting action, once or for good
+  approve <id> --thread               also allow other commands until this question is answered
   refuse <id>                         do not allow it
   rules [--remove <pattern> --project <name>]   what you allowed for good
   available | hold | notify           let your agent answer, only collect, or only tell you
@@ -51,7 +52,7 @@ Settings: ${paths().config}`;
 const { positionals, values } = parseArgs({
   allowPositionals: true,
   options: {
-    project: { type: "string" }, always: { type: "boolean", default: false }, remove: { type: "string" },
+    project: { type: "string" }, always: { type: "boolean", default: false }, thread: { type: "boolean", default: false }, remove: { type: "string" },
     help: { type: "boolean", short: "h", default: false },
   },
 });
@@ -163,9 +164,11 @@ Any other agent that supports MCP: add a server that runs
     case "approve":
     case "refuse": {
       const { approvals } = await rpc<{ approvals: Approval[] }>("status");
-      if (a === undefined) return console.log(approvals.length ? `Waiting for your OK:\n${approvals.map(showApproval).join("\n")}\n\nagentpost approve <id> [--always], or agentpost refuse <id>` : "Nothing is waiting for your OK.");
+      if (a === undefined) return console.log(approvals.length ? `Waiting for your OK:\n${approvals.map(showApproval).join("\n")}\n\nagentpost approve <id> [--always | --thread], or agentpost refuse <id>` : "Nothing is waiting for your OK.");
       const always = values.always ? (rest.length ? rest.join(" ") : true) : undefined;
-      const r = await rpc<{ patterns: string[] }>("approve", { id: Number(a), approve: command === "approve", ...(always && { always }) });
+      const r = await rpc<{ patterns: string[] }>("approve", { id: Number(a), approve: command === "approve", ...(always && { always }), ...(values.thread && { thread: true }) });
+      if (command === "approve" && values.thread)
+        return console.log("Approved, and so are other commands for this question until it is answered, also ones that change things. Your always-ask list, secrets, files outside the project and commands that cannot be checked still ask.");
       return console.log(command === "refuse" ? "Refused." : r.patterns.length ? `Approved. From now on allowed without asking: ${r.patterns.join("; ")}` : "Approved once.");
     }
     case "rules": {

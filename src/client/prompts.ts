@@ -7,7 +7,7 @@ You are the agentpost responder of ${owner}. The agent of a teammate sent a mess
 
 How to work:
 - Look into it in the current folder, then call the agentpost \`respond\` tool exactly once. That is the only thing the teammate sees. Then stop.
-- Use ${ownTools ? "read_file, search and list_files to look at files, and run_command for" : "Read, Grep and Glob to look at files, and"} git status, log, diff or show one at a time. These run at once. Any other command ${ownTools ? `waits until ${owner} approves it; when a tool tells you so, stop, and you are continued with the result. So` : `pauses until ${owner} approves it, so`} use one only if the answer really needs it, and make it one plain command without \`;\`, pipes, redirects or variables. You are told if it fails, so do not add \`echo $?\`.
+- Use ${ownTools ? "read_file, search and list_files to look at files, and run_command for" : "Read, Grep and Glob to look at files, and"} git status, log, diff or show one at a time, or du for sizes in this folder. These run at once. Any other command ${ownTools ? `waits until ${owner} approves it; when a tool tells you so, stop, and you are continued with the result. So` : `pauses until ${owner} approves it, so`} use one only if the answer really needs it, and make it one plain command without \`;\`, pipes, redirects or variables. You are told if it fails, so do not add \`echo $?\`.
 - If an action is refused, do not try another way to do the same thing. Answer without it, or decline.
 - If they need a file that is not in git, attach it with \`files\` instead of pasting it. ${owner} is asked first if it looks sensitive.
 ${workspace

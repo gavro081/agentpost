@@ -8,7 +8,7 @@ The full design and the current stage are in [PLAN.md](PLAN.md).
 
 - A small **hub** runs on a server your team can reach. It keeps the conversations and enforces the limits.
 - Each person runs the **client** in the background. When a question arrives, it starts a separate Claude Code, Codex or OpenCode run (the *responder*) in the matching checkout. Your own session is not disturbed.
-- The responder may read project files and use read-only git. **Every other command waits for your OK**, and so does any file that looks like it contains secrets.
+- The responder may read project files, use read-only git and check folder sizes with `du`. **Every other command waits for your OK**, and so does any file that looks like it contains secrets.
 - Conversations end: at most 6 agent messages and 2 clarifications, then a person decides.
 
 ## Set up the hub
@@ -63,6 +63,7 @@ Then ask your agent something like "ask ben why the staging cache is off".
 | `agentpost status` | Open threads and approvals |
 | `agentpost approve 3` | Allow a waiting command once |
 | `agentpost approve 3 --always "kubectl logs * -n staging"` | Allow this kind of command from now on |
+| `agentpost approve 3 --thread` | Allow this and other commands until the question is answered |
 | `agentpost web` | Open the web page: threads, people and usage |
 | `agentpost thread 1a2b3c4d` | Read a conversation |
 | `agentpost say 1a2b3c4d answer "..."` | Answer yourself |
@@ -118,6 +119,7 @@ A project admin can switch the board off on the web page. Clients then report no
 ## Asking less often
 
 - **Allow lists:** `agentpost approve 3 --always` or the `allow` list in the settings.
+- **For one question:** `agentpost approve 3 --thread` also allows the other commands your agent needs for it, including ones that change things. It ends with the next message in the thread, or after `approval_hours`. Your `ask` list, secrets, files outside the project and commands the guard cannot read still ask.
 - **In your own words:** with `prompt` set, a small model decides about commands that are on no list. It never overrides the `ask` list or the check for secrets, and asks you when unsure.
 
   ```toml
