@@ -7,7 +7,7 @@ The full design and the current stage are in [PLAN.md](PLAN.md).
 ## How it works
 
 - A small **hub** runs on a server your team can reach. It keeps the conversations and enforces the limits.
-- Each person runs the **client** in the background. When a question arrives, it starts a separate Claude Code or Codex run (the *responder*) in the matching checkout. Your own session is not disturbed.
+- Each person runs the **client** in the background. When a question arrives, it starts a separate Claude Code, Codex or OpenCode run (the *responder*) in the matching checkout. Your own session is not disturbed.
 - The responder may read project files and use read-only git. **Every other command waits for your OK**, and so does any file that looks like it contains secrets.
 - Conversations end: at most 6 agent messages and 2 clarifications, then a person decides.
 
@@ -28,7 +28,7 @@ Put a reverse proxy with HTTPS in front of it, and let it set `X-Forwarded-Proto
 
 ## Set up a client
 
-Needs Node 24 or newer, and Claude Code or Codex for answering.
+Needs Node 24 or newer, and Claude Code, Codex or OpenCode for answering.
 
 ```sh
 npm install && npm run build && npm install -g .
@@ -150,8 +150,8 @@ wait_seconds = 50        # how long your agent waits for an answer
 approval_hours = 8
 
 [responder]
-agent = "claude"         # or "codex"
-model = "haiku"          # by default a small, fast model of that agent
+agent = "claude"         # or "codex" or "opencode"
+model = "haiku"          # by default a small, fast one; for OpenCode the one you have set up
 turns_per_run = 15
 instructions = "The API lives in services/api."
 
@@ -170,7 +170,7 @@ The guard protects against mistakes, not against someone deliberately working ar
 ## Development
 
 ```sh
-npm test                 # everything, without a model
+npm test                 # everything, without a model; includes OpenCode if it is installed
 npm run typecheck
 test/live/ask.sh         # end to end with real Claude runs; RESPONDER=codex lets Codex answer
 test/live/duplicate.sh   # two people start the same feature

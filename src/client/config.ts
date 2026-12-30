@@ -19,8 +19,8 @@ export function ensureHome() {
 }
 
 const Responder = z.strictObject({
-  agent: z.enum(["claude", "codex"]).default("claude"),
-  /** Empty means a small, fast one of that agent. */
+  agent: z.enum(["claude", "codex", "opencode"]).default("claude"),
+  /** Empty means a small, fast one of that agent, or the one set up in OpenCode. */
   model: z.string().default(""),
   instructions: z.string().default(""),
   turns_per_run: z.number().int().min(1).max(200).default(15),

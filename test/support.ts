@@ -29,6 +29,8 @@ export interface Person {
   notices: string[];
   config: Config;
   script: Script;
+  /** Used in place of the scripted agent. */
+  adapter?: Adapter;
   guardWorks: boolean;
   /** Behaves like an agent that cannot pause, and uses the client's tools. */
   ownTools: boolean;
@@ -75,7 +77,7 @@ export async function person(name: string, project = "shop", device = "laptop"):
     hub: p.hub, chat: (o) => {
       p.chat = { asked: [], synced: 0, decide: o.decide };
       return { ask: async (a) => void p.chat.asked.push(a), sync: async () => void p.chat.synced++, stop: () => {} };
-    }, account: name, state: p.state, adapter, config: () => p.config,
+    }, account: name, state: p.state, adapter: () => p.adapter ?? adapter, config: () => p.config,
     notify: (title, body) => p.notices.push(`${title}: ${body}`), log: () => {},
   });
   void p.daemon.run();
@@ -85,10 +87,10 @@ export async function person(name: string, project = "shop", device = "laptop"):
 export const ask = (p: Person, to: string, text: string, extra = {}) =>
   p.daemon.handle("send", { cwd: p.folder, to, kind: "question", text, wait: 3, ...extra }) as Promise<{ thread: Thread; waiting: boolean; duplicate: boolean }>;
 export const read = (p: Person, id: string) => p.daemon.handle("read_thread", { id }) as Promise<Thread>;
-export const until = async <T>(f: () => T | Promise<T>): Promise<NonNullable<T>> => {
-  for (let i = 0; i < 150; i++) {
+export const until = async <T>(f: () => T | Promise<T>, seconds = 3): Promise<Exclude<NonNullable<T>, false>> => {
+  for (let i = 0; i < seconds * 50; i++) {
     const v = await f();
-    if (v) return v as NonNullable<T>;
+    if (v) return v as Exclude<NonNullable<T>, false>;
     await new Promise((r) => setTimeout(r, 20));
   }
   throw new Error(`timed out: ${f}`);
