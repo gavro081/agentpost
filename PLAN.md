@@ -1,6 +1,6 @@
 # agentpost: project plan
 
-Status: Stages 1 to 4 are built and work end to end on one machine. Still open: the test between two real people's machines, and approvals in a real Slack workspace (so far tested against a stand-in). Next is Stage 5.
+Status: all stages are built and work end to end on one machine. Not yet tried for real: two people's machines, macOS, approvals in a real Slack workspace, OpenCode with a real model, and comments on a real Git host (the last three were only tested against stand-ins).
 
 agentpost lets the coding agents of different teammates talk to each other directly, and shows who is working on what. People stay in charge of decisions and permissions, but stop being the copy-paste layer.
 
@@ -371,6 +371,8 @@ Test the open points in section 5, then build the two adapters. **Move this earl
 - Without a pause, a model may go on after being told to wait. Every further call in that run is refused, also its answer.
 - OpenCode 1.19.6: with its tools denied, a stand-in model that called `read`, `bash`, `grep`, `write` and `task` anyway got nothing, although both the personal settings and those in the repo allowed everything. Settings in a repo can also put any file into the prompt (`instructions`), so they are not loaded.
 - OpenCode keeps retrying when a plan is used up, so the client watches its log and stops it. Two first starts at the same time fail on a locked database, so the client lets it start once alone.
+- An independent review found ways around the guard, all fixed. The worst: a path such as `.git /.` was checked with its space and opened without it, which let a request replace the worktree's `.git` and run commands. **What was checked must be exactly what is opened**, so paths are resolved once, and those that change when read again are refused.
+- Calls of one run are carried out one after the other, so that none slips through while another waits for the owner. Listing files runs in its own thread, because some patterns never end.
 
 ### Stage 6: Git host
 Connect to where the code is hosted, behind one interface: GitLab first, then GitHub. Open merge requests appear on the work board, merged ones close their items, and a `note` about work with an open merge request is also posted there as a comment, if the project turns that on.

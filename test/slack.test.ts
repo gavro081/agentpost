@@ -90,13 +90,13 @@ it("ignores clicks of others", async () => {
   await quiet();
   expect(decided).toEqual([]);
 });
-it("an old message cannot approve a later call that got the same number", async () => {
+it("an old message cannot approve a later call", async () => {
   const a = approval();
   await slack.ask(a);
   const { ts } = state.chatMessages()[0]!;
   state.dropApprovals("t1");
   const b = approval("kubectl delete ns staging", 2000);
-  expect(b.id).toBe(a.id);
+  expect(b.id).not.toBe(a.id);
   click(ts);
   await until(() => calls.find((c) => c.method === "chat.update"));
   expect(decided).toEqual([]);

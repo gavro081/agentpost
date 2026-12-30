@@ -1,8 +1,9 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { home } from "../config.ts";
 import { cliCommand } from "../self.ts";
+import { startAgent } from "./process.ts";
 import type { Adapter, RunRequest, RunResult } from "./adapter.ts";
 
 /** Whatever model the owner has set up in OpenCode. */
@@ -48,14 +49,13 @@ interface Output {
 function opencode(r: { model: string; session?: string; prompt: string; cwd: string; config: string; signal: AbortSignal }): Promise<Output> {
   return new Promise((resolve) => {
     const args = ["run", "--pure", "--print-logs", "--log-level", "ERROR", "--format", "json", "--agent", NAME, ...(r.model === DEFAULT ? [] : ["--model", r.model]), ...(r.session ? ["--session", r.session] : [])];
-    const child = spawn("opencode", args, {
-      cwd: r.cwd, stdio: ["pipe", "pipe", "pipe"], signal: r.signal, killSignal: "SIGTERM",
+    const { child, stop } = startAgent("opencode", args, {
+      cwd: r.cwd, signal: r.signal, input: r.prompt,
       // The settings in a repo can put any file into the prompt.
       env: { ...process.env, OPENCODE_CONFIG_CONTENT: r.config, OPENCODE_DISABLE_PROJECT_CONFIG: "1", OPENCODE_DISABLE_AUTOUPDATE: "1", OPENCODE_DISABLE_EXTERNAL_SKILLS: "1", OPENCODE_PERMISSION: '{"*":"deny","agentpost_*":"allow"}' },
     });
     const out: Output = { text: [], problem: "", limit: false, usage: { input: 0, cached: 0, output: 0 } };
     let failed = 0, last = "";
-    child.stdin.on("error", () => {}).end(r.prompt);
     lines(child.stdout, (line) => {
       let e: any;
       try { e = JSON.parse(line); } catch { return; }
@@ -76,7 +76,7 @@ function opencode(r: { model: string; session?: string; prompt: string; cwd: str
       out.limit ||= LIMIT.test(line);
       if (!out.limit && ++failed < MAX_ERRORS) return;
       out.problem = /error(?:\.error)?="([^"]*)/.exec(line)?.[1] ?? last;
-      child.kill("SIGTERM");
+      stop();
     });
     child.on("error", (e) => (out.problem ||= e.message));
     child.on("close", (code) => {

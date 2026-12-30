@@ -12,16 +12,16 @@ export async function serveMcp() {
   const run = process.env.AGENTPOST_RUN;
   const cwd = process.env.CLAUDE_PROJECT_DIR ?? process.cwd();
   const server = new McpServer({ name: "agentpost", version: "0.1.0" });
-  const call = async <T>(method: string, params: object = {}): Promise<T> => {
+  const call = async <T>(method: string, params: object = {}, timeout?: number): Promise<T> => {
     if (!run) await ensureDaemon();
-    return callDaemon<T>(method, { cwd, ...(run && { run }), ...params });
+    return callDaemon<T>(method, { cwd, ...(run && { run }), ...params }, timeout);
   };
   // Tools of features that are off are not loaded, which also saves tokens. If the project cannot be
   // reached now, everything loads and the hub refuses what is off.
   const features = run ? undefined : await call<Features | undefined>("features").catch(() => undefined);
   // Set for agents that cannot pause at a call: they get the client's own tools, and the guard decides inside the client.
   const own = run ? process.env.AGENTPOST_TOOLS : undefined;
-  const guarded = async <T>(tool: string, input: object): Promise<{ text: string } | { value: T }> => call("tool", { tool, input });
+  const guarded = async <T>(tool: string, input: object): Promise<{ text: string } | { value: T }> => call("tool", { tool, input }, 300_000);
   const reply = (text: string) => ({ content: [{ type: "text" as const, text }] });
 
   const files = z.array(z.string()).max(10).optional().describe("Paths of files to send along. For files that are not in git.");

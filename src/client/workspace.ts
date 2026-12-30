@@ -1,9 +1,9 @@
 // A separate worktree in which a responder may change files, so the owner's checkout stays as it is.
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { home } from "./config.ts";
+import { home, inside } from "./config.ts";
 import { GENERATED } from "./files.ts";
 
 export interface Workspace {
@@ -24,7 +24,7 @@ const run = promisify(execFile);
 /** Checkouts can be slow, and must not hold up the rest of the client. */
 const git = (cwd: string, ...args: string[]): Promise<string | undefined> =>
   // Hooks of the repo are the owner's, for the owner's own commits.
-  run("git", ["-c", "core.hooksPath=/dev/null", ...args], { cwd, maxBuffer: 64 * 1024 * 1024, timeout: 5 * 60_000 }).then((r) => r.stdout.trim(), () => undefined);
+  run("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args], { cwd, maxBuffer: 64 * 1024 * 1024, timeout: 5 * 60_000 }).then((r) => r.stdout.trim(), () => undefined);
 
 export const hasWorkspace = (thread: string) => existsSync(of(thread).path);
 
@@ -52,6 +52,7 @@ export async function closeWorkspace(folder: string, thread: string, title: stri
   const w = of(thread);
   if (!existsSync(w.path)) return {};
   const kept: Leftover = { folder: w.path };
+  if (!(await isOurs(folder, w.path))) return kept;
   const status = await git(w.path, "status", "--porcelain", "--untracked-files=all");
   if (status === undefined) return kept;
   if (status) {
@@ -68,6 +69,19 @@ export async function closeWorkspace(folder: string, thread: string, title: stri
   rmSync(baseFile(w), { force: true });
   if (count === "0") await git(folder, "branch", "-D", w.branch);
   return changes;
+}
+
+/** Git runs what the settings of a repo say, so the worktree must still belong to the owner's repo. */
+async function isOurs(folder: string, path: string): Promise<boolean> {
+  const common = await git(folder, "rev-parse", "--git-common-dir");
+  if (common === undefined) return false;
+  try {
+    const file = join(path, ".git");
+    const dir = lstatSync(file).isFile() && /^gitdir: (.+)\n?$/.exec(readFileSync(file, "utf8"))?.[1];
+    return Boolean(dir) && inside(realpathSync(join(resolve(folder, common), "worktrees")), realpathSync(resolve(path, dir as string)));
+  } catch {
+    return false;
+  }
 }
 
 /** Ignored files, and files inside other repos, are not in the commit and would be deleted with the worktree. */

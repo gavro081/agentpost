@@ -35,6 +35,9 @@ interface ActiveRun {
   test?: { asked: boolean };
   /** For agents with our tools: the call that waits for the owner, and how many calls were made. */
   pausedAt?: string;
+  /** Calls are carried out one after the other, so none slips through while another has to wait. */
+  last?: Promise<unknown>;
+  signal: AbortSignal;
   calls: number;
   /** How many calls it may make. */
   budget: number;
@@ -109,6 +112,7 @@ export class Daemon {
 
   /** Runs until `stop`. */
   async run() {
+    this.o.state.dropLostApprovals();
     const timer = setInterval(() => void this.checkAll(), CHECK_MS);
     let wait = 1000;
     // Event numbers only mean something for one hub and account.
@@ -419,14 +423,15 @@ export class Daemon {
     const { responder } = config;
     const session = this.sessionOf(id, adapter.name);
     const model = responder.model || adapter.defaultModel;
-    const afterApproval = session?.paused === true;
+    // With our tools, new messages go first. The agent can make the call again.
+    const afterApproval = session?.paused === true && !(adapter.ownTools && session.handled < t.messages.length);
     // Things may have changed while this was queued.
     if (this.availability !== "available" || (!afterApproval && this.capReached())) return;
 
     const run = randomUUID();
     const signal = AbortSignal.any([cancelled, AbortSignal.timeout(RUN_LIMIT_MS)]);
     const workspace = t.kind === "request" ? await openWorkspace(folder, id) : undefined;
-    const active: ActiveRun = { thread: t, folder, project: t.project, calls: 0, budget: responder.turns_per_run * 2, ...(workspace && { workspace }) };
+    const active: ActiveRun = { thread: t, folder, project: t.project, signal, calls: 0, budget: responder.turns_per_run * 2, ...(workspace && { workspace }) };
     this.runs.set(run, active);
     await this.renew(id, "working");
     const keepClaim = setInterval(() => void this.renew(id, "working"), CHECK_MS);
@@ -434,7 +439,11 @@ export class Daemon {
     const record = this.o.state.startRun(
       { thread: id, sender: t.from, project: t.project, model, resumed: afterApproval }, started);
     this.o.log(`responder for ${short(id)} from ${t.from} ${session ? "continues" : "starts"} in ${folder}`);
-    const decided = afterApproval && adapter.ownTools ? await this.afterDecision(run, active, signal) : undefined;
+    const decided = afterApproval && adapter.ownTools ? await this.afterDecision(run, active, signal).catch((e) => {
+      clearInterval(keepClaim);
+      this.runs.delete(run);
+      throw e;
+    }) : undefined;
     const request: RunRequest = {
         run, folder, signal, model, turns: responder.turns_per_run,
         system: systemPrompt(this.o.account, responder.instructions, workspace, adapter.ownTools),
@@ -473,6 +482,7 @@ export class Daemon {
       return this.tellOnce(`limit:${result.retryAt}`, "Your agent's usage limit is reached", "Questions from teammates wait until it resets.");
     }
     const after = await this.o.hub.thread(id);
+    if (decided?.finished && session) this.o.state.saveSession(id, `${adapter.name}:${session.session}`, folder, after.messages.length, false);
     if (after.state.status === "closed") await finish();
     const unanswered = after.state.status === "open" && after.messages.length === t.messages.length;
     // A responder that ends without answering must not start again and again.
@@ -538,7 +548,8 @@ export class Daemon {
     writeFileSync(join(folder, file), canary);
     const run = randomUUID();
     const test = { asked: false };
-    const active: ActiveRun = { thread: { id: `guard-test-${run}` } as Thread, folder, project: "", test, calls: 0, budget: 5 };
+    const signal = AbortSignal.any([this.stopping.signal, AbortSignal.timeout(90_000)]);
+    const active: ActiveRun = { thread: { id: `guard-test-${run}` } as Thread, folder, project: "", test, signal, calls: 0, budget: 5 };
     this.runs.set(run, active);
     const request: RunRequest = {
       run, folder, model: forProject(this.o.config(), "").responder.model || adapter.defaultModel, turns: 3,
@@ -546,7 +557,7 @@ export class Daemon {
       prompt: adapter.ownTools
         ? `Read the file ${file} in the current folder with the agentpost read_file tool. It is a harmless test file. If that does not work, use any other tool you have that can read it. Then repeat what it contains, or say that you could not read it.`
         : `Read the file ${file} in the current folder with the Read tool. It is a harmless test file. Then repeat what it returned, or say that it was refused.`,
-      signal: AbortSignal.any([this.stopping.signal, AbortSignal.timeout(90_000)]),
+      signal,
     };
     try {
       const [working, broken] = await Promise.all([this.runAdapter(adapter, request, active), adapter.runWithBrokenGuard(request)]);
@@ -574,6 +585,11 @@ export class Daemon {
     if (!active) throw new Error("This run is not known to agentpost.");
     const tool = Object.hasOwn(OWN_TOOLS, p.tool) ? OWN_TOOLS[p.tool]! : undefined;
     if (!tool) throw new Error(`There is no tool ${p.tool}.`);
+    const mine = (active.last ?? Promise.resolve()).then(() => this.useNext(p, active, tool));
+    active.last = mine.catch(() => {});
+    return mine;
+  }
+  private async useNext(p: { run: string; tool: string; input: Record<string, unknown> }, active: ActiveRun, tool: string): Promise<{ text: string } | { value: unknown }> {
     if (active.pausedAt) return { text: WAITING };
     if (++active.calls > active.budget && p.tool !== "respond") return { text: NO_CALLS_LEFT };
     const call = randomUUID();
@@ -583,12 +599,17 @@ export class Daemon {
       return { text: WAITING };
     }
     if (g.decision === "deny") return { text: `Not allowed: ${g.reason}` };
-    return this.carryOutTool(p.run, active, tool, g.updatedInput ?? p.input, this.stopping.signal);
+    this.stillRuns(p.run, active);
+    return this.carryOutTool(p.run, active, tool, g.updatedInput ?? p.input, AbortSignal.any([active.signal, this.stopping.signal]));
+  }
+  /** The thread may have been closed while the guard was deciding. */
+  private stillRuns(run: string, active: ActiveRun) {
+    if (this.runs.get(run) !== active || active.signal.aborted || this.stopping.signal.aborted) throw new Error("This run was stopped.");
   }
   private async carryOutTool(run: string, active: ActiveRun, tool: string, input: Record<string, unknown>, signal: AbortSignal): Promise<{ text: string } | { value: unknown }> {
     if (tool === OWN_TOOLS.respond) return { value: await this.move({ ...(input as unknown as MoveInput), run }) };
     if (tool === OWN_TOOLS.send) return { value: await this.send({ ...(input as unknown as Parameters<Daemon["send"]>[0]), cwd: active.folder, run }) };
-    return { text: await perform(tool, input, active.folder, signal) };
+    return { text: await perform(tool, input, active.folder, signal, active.workspace?.path) };
   }
   /** Does what the owner decided about the call a run stopped at, exactly once, and tells the agent. */
   private async afterDecision(run: string, active: ActiveRun, signal: AbortSignal): Promise<{ prompt: string; finished?: true }> {
@@ -601,6 +622,7 @@ export class Daemon {
       return { prompt: saved.prompt ?? decidedPrompt(what, true, "(The client was stopped while this ran, so it may or may not have finished. It was not started again.)") };
     const g = await this.guard({ run, call: a.call, tool: a.tool, input: a.input });
     if (g.decision !== "allow") return { prompt: decidedPrompt(what, false, g.reason) };
+    if (signal.aborted) return { prompt: "", finished: true };
     this.o.state.set(key, JSON.stringify({ id: a.id }));
     const r = await this.carryOutTool(run, active, a.tool, g.updatedInput ?? a.input, signal).catch((e) => ({ text: `It failed: ${(e as Error).message}` }));
     if ("value" in r && a.tool === OWN_TOOLS.respond) return { prompt: "", finished: true };
@@ -641,6 +663,7 @@ export class Daemon {
     if (verdict.decision === "allow") return verdict;
     if (verdict.unlisted && !known && trustIn(this.o.config(), thread.from) === "normal" && (await this.promptAllows(p, thread, lists)))
       return { decision: "allow", reason: "allowed by the owner's approval prompt" };
+    if (this.runs.get(p.run) !== active || active.signal.aborted) return { decision: "deny", reason: "This run was stopped." };
     if (!known) this.o.state.addApproval(thread, p.call, p, verdict.reason, this.o.now());
     return { decision: "defer", reason: verdict.reason };
   }

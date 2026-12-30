@@ -34,7 +34,18 @@ CREATE TABLE published (project TEXT PRIMARY KEY, hub TEXT NOT NULL, names TEXT 
 `;
 const NOTES = `CREATE TABLE notes (id INTEGER PRIMARY KEY, project TEXT NOT NULL, question TEXT NOT NULL, answer TEXT NOT NULL, at INTEGER NOT NULL);`;
 const CHAT = `CREATE TABLE chat_messages (ts TEXT PRIMARY KEY, channel TEXT NOT NULL, approval INTEGER NOT NULL, created INTEGER NOT NULL, title TEXT NOT NULL);`;
-const MIGRATIONS = [SCHEMA, FILES, NOTES, CHAT];
+/** An approval's number is never used again, so an old `approve 1` cannot mean something new. */
+const NUMBERS = `
+CREATE TABLE approvals2 (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, thread TEXT NOT NULL, call TEXT NOT NULL, tool TEXT NOT NULL, input TEXT NOT NULL, reason TEXT NOT NULL,
+  sender TEXT NOT NULL, project TEXT NOT NULL, asked TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending', created INTEGER NOT NULL, UNIQUE (thread, call)
+);
+INSERT INTO approvals2 SELECT id, thread, call, tool, input, reason, sender, project, asked, status, created FROM approvals;
+DROP TABLE approvals;
+ALTER TABLE approvals2 RENAME TO approvals;
+`;
+const MIGRATIONS = [SCHEMA, FILES, NOTES, CHAT, NUMBERS];
 
 export interface Approval {
   id: number;
@@ -173,6 +184,11 @@ export class State {
   /** Withdraws what is still pending for a thread, except the call the run is paused at. */
   dropApprovals(thread: string, except = "") {
     this.run("DELETE FROM approvals WHERE thread = ? AND status = 'pending' AND call != ?", thread, except);
+  }
+  /** Asked by a run that never got to the point where it could be continued, because the client was stopped. */
+  dropLostApprovals() {
+    this.run(`DELETE FROM approvals WHERE status = 'pending' AND tool NOT IN ('start', 'get_file', 'attach')
+      AND thread NOT IN (SELECT thread FROM sessions WHERE paused = 1)`);
   }
   addChatMessage(m: ChatMessage) {
     this.run("INSERT OR REPLACE INTO chat_messages (ts, channel, approval, created, title) VALUES (?, ?, ?, ?, ?)", m.ts, m.channel, m.approval, m.created, m.title);
