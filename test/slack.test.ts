@@ -77,12 +77,12 @@ it("asks the owner, takes one click, and removes the buttons", async () => {
   expect(text).not.toContain("mrkdwn");
   const { ts } = state.chatMessages()[0]!;
   click(ts);
-  await until(() => calls.find((c) => c.method === "chat.update"));
+  // The message is forgotten once Slack has confirmed the change.
+  await until(() => state.chatMessages().length === 0);
   expect(decided).toEqual([[a.id, true]]);
   expect(acks.map((x) => JSON.parse(x))).toEqual([{ envelope_id: "e1" }]);
   expect(calls.at(-1)!.body).toMatchObject({ channel: "D1", ts });
   expect(JSON.stringify(calls.at(-1)!.body)).toContain("Approved");
-  expect(state.chatMessages()).toEqual([]);
 });
 it("ignores clicks of others", async () => {
   await slack.ask(approval());

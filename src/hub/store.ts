@@ -105,8 +105,23 @@ CREATE TABLE profiles (
 CREATE TABLE collected (transfer TEXT NOT NULL REFERENCES transfers, device INTEGER NOT NULL, PRIMARY KEY (transfer, device));
 `;
 
+const HOST = `
+CREATE TABLE repos (
+  id INTEGER PRIMARY KEY, project INTEGER NOT NULL REFERENCES projects, name TEXT NOT NULL COLLATE NOCASE,
+  kind TEXT NOT NULL, origin TEXT NOT NULL, path TEXT NOT NULL, seen INTEGER NOT NULL DEFAULT 0, problem TEXT, UNIQUE (project, name)
+);
+CREATE TABLE requests (
+  repo INTEGER NOT NULL REFERENCES repos ON DELETE CASCADE, number INTEGER NOT NULL, title TEXT NOT NULL, author TEXT NOT NULL, url TEXT NOT NULL,
+  branch TEXT, state TEXT NOT NULL, updated INTEGER NOT NULL, PRIMARY KEY (repo, number)
+);
+CREATE TABLE comments (
+  thread TEXT PRIMARY KEY REFERENCES threads, repo INTEGER NOT NULL REFERENCES repos ON DELETE CASCADE, number INTEGER NOT NULL, url TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'waiting', tries INTEGER NOT NULL DEFAULT 0
+);
+`;
+
 /** Each entry moves the database one version forward. Never edit an entry that has been released. */
-const MIGRATIONS = [SCHEMA, FILES, PROFILES, ANSWERS, WEB, BOARD, DEVICES];
+const MIGRATIONS = [SCHEMA, FILES, PROFILES, ANSWERS, WEB, BOARD, DEVICES, HOST];
 
 export type Row = Record<string, any>;
 

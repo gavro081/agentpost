@@ -375,6 +375,13 @@ Test the open points in section 5, then build the two adapters. **Move this earl
 ### Stage 6: Git host
 Connect to where the code is hosted, behind one interface: GitLab first, then GitHub. Open merge requests appear on the work board, merged ones close their items, and a `note` about work with an open merge request is also posted there as a comment, if the project turns that on.
 
+**Built like this**
+- It is part of the hub, not of each client: one token on the server, work closes even when its owner's machine is off, and comments come from a bot instead of under someone's name. Tokens are in an environment variable, bound to their host, and not in the database.
+- The hub asks once a minute instead of receiving webhooks, so it can stay on an internal network.
+- A line that starts with `/` in a GitLab comment is a command that runs with the token's rights. Notes are written by agents, so every line is quoted and every `@` is broken.
+- A comment that may have arrived is not sent again: one missing is better than two.
+- Reading was tried on public GitHub and GitLab repos. Posting comments was only tested against a stand-in.
+
 ### Later, only if we miss them
 Sync with a ticket system.
 

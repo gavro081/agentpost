@@ -2,9 +2,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { z } from "zod";
 import type {
-  Activity, Availability, Features, FileRequestBody, FileUpdateBody, HubEvent, Me, Member, Message, MoveBody, Profile, SendBody, SendResult, SharedName,
+  Activity, Availability, FileRequestBody, FileUpdateBody, HubEvent, Me, Member, Message, MoveBody, Profile, SendBody, SendResult, SharedName,
   SharedNamesBody, Thread, ThreadSummary, Transfer, Usage, UsageRow,
 } from "../shared/api.ts";
+import { FeaturesBody, type Features } from "../shared/api.ts";
 import {
   LIMITS, RuleError, applyMove, blocksDuplicate, closeByHuman, duplicateKey, expire, keywords, newBudget, openThread, reopenByHuman,
   type Budget, type Move, type Side, type ThreadState,
@@ -65,7 +66,7 @@ export class Hub {
       availability: this.store.one("SELECT availability FROM accounts WHERE id = ?", c.account)!.availability,
       projects: this.store.all(
         "SELECT p.name, m.role, p.features FROM memberships m JOIN projects p ON p.id = m.project WHERE m.account = ? ORDER BY p.name", c.account)
-        .map((p) => ({ name: p.name, role: p.role, features: JSON.parse(p.features) })),
+        .map((p) => ({ name: p.name, role: p.role, features: FeaturesBody.parse(JSON.parse(p.features)) })),
     };
   }
 
@@ -101,8 +102,11 @@ export class Hub {
       throw new HubError(403, "not-admin", "Only an admin of this project can do that.");
     return id;
   }
+  featuresOf(project: number): Features {
+    return FeaturesBody.parse(JSON.parse(this.store.one("SELECT features FROM projects WHERE id = ?", project)!.features));
+  }
   private needFeature(project: number, feature: keyof Features) {
-    if (!(JSON.parse(this.store.one("SELECT features FROM projects WHERE id = ?", project)!.features) as Features)[feature])
+    if (!this.featuresOf(project)[feature])
       throw new HubError(409, "feature-off", "This is switched off in this project.");
   }
 
@@ -230,6 +234,10 @@ export class Hub {
       this.saveBudget(budgetId, step.budget);
       const seq = this.addMessage(id, "sender", c, input.by, "open", { text: input.text });
       this.attach(c, input.files, id, seq, to.id, projectId, notify);
+      if (input.kind === "note" && input.work !== undefined) {
+        const { host, comments } = this.featuresOf(projectId);
+        if (host && comments) this.board.addComment(id, input.work);
+      }
       notify("thread", id);
       return { thread: this.view(c, id), duplicate: false };
     });
@@ -637,7 +645,9 @@ export class Hub {
       id: row.id, project: row.project_name, repo: row.repo, kind: row.kind, from: row.sender_name, to: row.receiver_name,
       side: row.sender === c.account ? "sender" : row.receiver === c.account ? "receiver" : null,
       state, status: this.status(row, state), parent: row.parent,
-      work: row.work === null ? null : { id: row.work, goal: row.work_goal, branch: row.work_branch }, text: row.first_text, action: row.action ? JSON.parse(row.action) : null, createdAt: row.created, updatedAt: row.updated,
+      work: row.work === null ? null : { id: row.work, goal: row.work_goal, branch: row.work_branch },
+      comment: (this.store.one("SELECT url, state FROM comments WHERE thread = ?", row.id) as ThreadSummary["comment"] | undefined) ?? null,
+      text: row.first_text, action: row.action ? JSON.parse(row.action) : null, createdAt: row.created, updatedAt: row.updated,
     };
   }
   private status(row: Row, state: ThreadState): string {

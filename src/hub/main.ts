@@ -3,7 +3,9 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { parseArgs } from "node:util";
 import { Admin } from "./admin.ts";
+import { GitSync, parseRepo, parseTokens } from "./git-host.ts";
 import { buildServer } from "./server.ts";
+import { Hub } from "./service.ts";
 import { Store } from "./store.ts";
 
 const HELP = `agentpost-hub <command>
@@ -14,12 +16,16 @@ const HELP = `agentpost-hub <command>
   invite <account>                     a new invite code, for another device
   member-add <project> <account> [--admin]
   member-remove <project> <account>
+  repo-add <project> <web address> [--kind gitlab|github]
+                                       show its merge requests on the work board
+  repo-remove <project> <repo>
   revoke <account> [device]            sign out one device, or all of them
   list                                 projects, members and devices
 
-Settings: AGENTPOST_DB (default ./data/hub.sqlite), PORT (8787), HOST (127.0.0.1)`;
+Settings: AGENTPOST_DB (default ./data/hub.sqlite), PORT (8787), HOST (127.0.0.1),
+AGENTPOST_GIT_TOKENS (gitlab.example.com=token github.com=token)`;
 
-const { positionals, values } = parseArgs({ allowPositionals: true, options: { admin: { type: "boolean", default: false } } });
+const { positionals, values } = parseArgs({ allowPositionals: true, options: { admin: { type: "boolean", default: false }, kind: { type: "string" } } });
 const [command, a, b] = positionals;
 const need = (...args: (string | undefined)[]) => {
   if (args.some((x) => x === undefined)) {
@@ -34,16 +40,20 @@ const open = () => {
   mkdirSync(dirname(path), { recursive: true });
   return new Store(path);
 };
+const tokens = () => parseTokens(process.env.AGENTPOST_GIT_TOKENS ?? "");
 const showInvite = (account: string, code: string) =>
   console.log(`Invite code for ${account} (works once, for 7 days):\n\n  ${code}\n`);
 
 try {
   switch (command) {
     case "serve": {
-      const app = buildServer(open());
+      const store = open();
+      const app = buildServer(store);
+      const sync = new GitSync(store, new Hub(store), { tokens: tokens(), log: (line) => console.log(line) });
       const address = await app.listen({ port: Number(process.env.PORT ?? 8787), host: process.env.HOST ?? "127.0.0.1" });
       console.log(`agentpost hub listening on ${address}`);
-      for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => app.close().then(() => process.exit(0)));
+      const stopSync = sync.start();
+      for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => stopSync().then(() => app.close()).then(() => process.exit(0)));
       break;
     }
     case "project-create": {
@@ -74,6 +84,20 @@ try {
       console.log(`Removed ${account} from ${project}.`);
       break;
     }
+    case "repo-add": {
+      const [project, address] = need(a, b);
+      const repo = parseRepo(address!, values.kind);
+      const store = open();
+      await new GitSync(store, new Hub(store), { tokens: tokens() }).check(repo);
+      console.log(`Added ${new Admin(store).addRepo(project!, repo)} to ${project}. Its merge requests appear on the board within a minute.`);
+      break;
+    }
+    case "repo-remove": {
+      const [project, name] = need(a, b);
+      new Admin(open()).removeRepo(project!, name!);
+      console.log(`Removed ${name} from ${project}.`);
+      break;
+    }
     case "revoke": {
       const [account] = need(a);
       console.log(`Signed out ${new Admin(open()).revoke(account!, b)} device(s) of ${account}.`);
@@ -81,7 +105,10 @@ try {
     }
     case "list": {
       const { projects, accounts } = new Admin(open()).list();
-      for (const p of projects) console.log(`project ${p.name}: ${p.members.map((m) => (m.role === "admin" ? `${m.name} (admin)` : m.name)).join(", ") || "no members"}`);
+      for (const p of projects) {
+        console.log(`project ${p.name}: ${p.members.map((m) => (m.role === "admin" ? `${m.name} (admin)` : m.name)).join(", ") || "no members"}`);
+        for (const r of p.repos) console.log(`  repo ${r.address}${r.problem ? `: ${r.problem}` : ""}`);
+      }
       for (const x of accounts) console.log(`account ${x.name}: ${x.devices.join(", ") || "no devices"}`);
       break;
     }

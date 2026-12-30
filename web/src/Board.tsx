@@ -1,19 +1,26 @@
-import type { WorkItem } from "../../src/shared/api.ts";
+import type { OtherRequest, WorkItem } from "../../src/shared/api.ts";
 import { ago, enc, useLive } from "./api.ts";
 import { link } from "./main.tsx";
 
 export function Board({ project }: { project: string }) {
   const { data, error } = useLive<WorkItem[]>(`/projects/${enc(project)}/work`, 15);
+  const { data: requests = [] } = useLive<OtherRequest[]>(`/projects/${enc(project)}/requests`, 30);
   if (!data) return <p className="center">{error ? error.message : "Loading…"}</p>;
-  const repos = [...new Set(data.map((w) => w.repo))].sort();
+  const repos = [...new Set([...data, ...requests].map((w) => w.repo))].sort();
   return (
     <main className="page">
-      {data.length === 0 && <p className="empty">Nobody has work in progress. Changed branches appear here by themselves.</p>}
+      {repos.length === 0 && <p className="empty">Nobody has work in progress. Changed branches appear here by themselves.</p>}
       {repos.map((repo) => (
         <section key={repo}>
           <h2>{repo}</h2>
           <ul className="people">
             {data.filter((w) => w.repo === repo).map((w) => <Item key={w.id} item={w} project={project} shared={sharedPaths(w, data)} />)}
+            {requests.filter((r) => r.repo === repo).map((r) => (
+              <li key={`!${r.number}`}><div className="grow">
+                <p className="row"><span><b>{r.author}</b></span><span className="meta">{ago(r.updatedAt)}</span></p>
+                <p>{/^https?:\/\//.test(r.url) ? <a href={r.url} rel="noreferrer noopener" target="_blank">{r.title}</a> : r.title}</p>
+              </div></li>
+            ))}
           </ul>
         </section>
       ))}
