@@ -21,7 +21,8 @@ export interface GuardRules {
 }
 export type Verdict =
   | { decision: "allow"; reason: string; updatedInput?: Record<string, unknown> }
-  | { decision: "ask"; reason: string }
+  /** `unlisted`: no rule speaks against it, so the owner's approval prompt may decide. */
+  | { decision: "ask"; reason: string; unlisted?: true }
   /** Refused with advice, without disturbing the owner. */
   | { decision: "redirect"; reason: string };
 
@@ -39,8 +40,9 @@ export function judge(call: ToolCall, rules: GuardRules): Verdict {
   if (tool === "Read" || tool === "Grep" || tool === "Glob") return judgeRead(tool, input, rules);
   if (tool === "Edit" || tool === "Write") return judgeWrite(tool, input, rules);
   if (tool.startsWith("mcp__") && rules.allow.includes(tool)) return allow("on your list");
-  return ask("not on your list");
+  return UNLISTED;
 }
+const UNLISTED: Verdict = { decision: "ask", reason: "not on your list", unlisted: true };
 
 function judgeRead(tool: string, input: Record<string, unknown>, rules: GuardRules): Verdict {
   const key = tool === "Read" ? "file_path" : "path";
@@ -97,7 +99,7 @@ function judgeCommand(command: string, rules: GuardRules): Verdict {
     if (!rewritten) return allow("on the automatic list");
     return parts.length === 1 ? allow("read-only git", { command: git[0]!.map(quote).join(" ") }) : USE_FILE_TOOLS;
   }
-  return parts.every((p, i) => FILE_COMMANDS.has(p[0]!) || git[i]) ? USE_FILE_TOOLS : ask("not on your list");
+  return parts.every((p, i) => FILE_COMMANDS.has(p[0]!) || git[i]) ? USE_FILE_TOOLS : UNLISTED;
 }
 const USE_FILE_TOOLS: Verdict = {
   decision: "redirect",

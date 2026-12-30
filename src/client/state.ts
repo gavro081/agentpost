@@ -32,7 +32,8 @@ CREATE TABLE given (
 );
 CREATE TABLE published (project TEXT PRIMARY KEY, hub TEXT NOT NULL, names TEXT NOT NULL);
 `;
-const MIGRATIONS = [SCHEMA, FILES];
+const NOTES = `CREATE TABLE notes (id INTEGER PRIMARY KEY, project TEXT NOT NULL, question TEXT NOT NULL, answer TEXT NOT NULL, at INTEGER NOT NULL);`;
+const MIGRATIONS = [SCHEMA, FILES, NOTES];
 
 export interface Approval {
   id: number;
@@ -110,6 +111,24 @@ export class State {
   /** Continuing after an approval is not a new run, and one stopped by the plan's limit did no work. */
   runsSince(time: number): number {
     return this.one("SELECT count(*) AS n FROM runs WHERE started >= ? AND resumed = 0 AND outcome IS NOT 'limit'", time)!.n;
+  }
+
+  usageSince(time: number): { sender: string; model: string; runs: number; input: number; cached: number; output: number }[] {
+    return this.all(
+      `SELECT sender, model, sum(resumed = 0) AS runs, coalesce(sum(input), 0) AS input, coalesce(sum(cached), 0) AS cached, coalesce(sum(output), 0) AS output
+       FROM runs WHERE started >= ? GROUP BY sender, model ORDER BY input + output DESC`, time) as never;
+  }
+
+  // ---- the owner's notes ----
+  addNote(project: string, question: string, answer: string, now: number): number {
+    this.run("DELETE FROM notes WHERE project = ? AND question = ?", project, question);
+    return Number(this.run("INSERT INTO notes (project, question, answer, at) VALUES (?, ?, ?, ?)", project, question, answer, now).lastInsertRowid);
+  }
+  notes(project?: string): { id: number; project: string; question: string; answer: string; at: number }[] {
+    return this.all("SELECT * FROM notes WHERE project = coalesce(?, project) ORDER BY at DESC", project ?? null) as never;
+  }
+  removeNote(id: number): boolean {
+    return this.run("DELETE FROM notes WHERE id = ?", id).changes === 1;
   }
 
   // ---- approvals ----

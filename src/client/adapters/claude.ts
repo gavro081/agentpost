@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { home } from "../config.ts";
 import { cliCommand, shellCommand } from "../self.ts";
@@ -14,7 +15,7 @@ function args(r: RunRequest): string[] {
       PreToolUse: [{
         matcher: "*",
         // Without onFailure, a guard that crashes or hangs would let file reads through.
-        hooks: [{ type: "command", command: shellCommand("hook", "guard"), timeout: 20, onFailure: "block" }],
+        hooks: [{ type: "command", command: shellCommand("hook", "guard"), timeout: 60, onFailure: "block" }],
       }],
     },
   };
@@ -28,11 +29,28 @@ function args(r: RunRequest): string[] {
   ];
 }
 
+const cleanEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !SESSION_MARKERS.test(k)));
+const usageOf = (u: any = {}) => ({
+  input: (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0), cached: u.cache_read_input_tokens ?? 0, output: u.output_tokens ?? 0,
+});
+
+async function askModel(r: { system: string; prompt: string; model: string; signal: AbortSignal }) {
+  const answer = promisify(execFile)("claude", [
+    "-p", r.prompt, "--system-prompt", r.system, "--model", r.model, "--output-format", "json", "--tools", "", "--max-turns", "1",
+    "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands", "--permission-mode", "dontAsk", "--no-session-persistence",
+  ], { cwd: tmpdir(), env: cleanEnv(), signal: r.signal, maxBuffer: 4 * 1024 * 1024 });
+  answer.child.stdin?.end();
+  const { stdout } = await answer;
+  const result = JSON.parse(stdout);
+  const final = Array.isArray(result) ? result.findLast((e) => e.type === "result") : result;
+  if (final.is_error) throw new Error(String(final.result));
+  return { text: String(final.result ?? ""), usage: usageOf(final.usage) };
+}
+
 function run(r: RunRequest, agentpostHome: string): Promise<RunResult> {
   return new Promise((resolve) => {
-    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !SESSION_MARKERS.test(k)));
     const child = spawn("claude", args(r), {
-      cwd: r.folder, env: { ...env, AGENTPOST_RUN: r.run, AGENTPOST_HOME: agentpostHome },
+      cwd: r.folder, env: { ...cleanEnv(), AGENTPOST_RUN: r.run, AGENTPOST_HOME: agentpostHome },
       stdio: ["ignore", "pipe", "pipe"], signal: r.signal, killSignal: "SIGTERM",
     });
     let buffer = "", errors = "", session: string | undefined, final: any, retryAt: number | undefined;
@@ -52,12 +70,7 @@ function run(r: RunRequest, agentpostHome: string): Promise<RunResult> {
     let failure = "";
     child.on("error", (e) => (failure = e.message));
     child.on("close", (code) => {
-      const u = final?.usage ?? {};
-      const usage = {
-        input: (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0),
-        cached: u.cache_read_input_tokens ?? 0, output: u.output_tokens ?? 0,
-      };
-      const base = { usage, ...(session && { session }) };
+      const base = { usage: usageOf(final?.usage), ...(session && { session }) };
       if (final?.stop_reason === "tool_deferred") return resolve({ ...base, outcome: "paused", detail: "", pausedAt: final.deferred_tool_use?.id });
       const detail = failure || String(final?.result || final?.subtype || errors.trim() || `claude exited with code ${code}`);
       if (retryAt !== undefined && (final?.is_error || code !== 0)) return resolve({ ...base, outcome: "limit", detail, retryAt });
@@ -70,5 +83,6 @@ export const claude: Adapter = {
   name: "claude",
   version: async () => (await promisify(execFile)("claude", ["--version"], { timeout: 15_000 })).stdout.trim(),
   run: (r) => run(r, home()),
+  ask: askModel,
   runWithBrokenGuard: (r) => run(r, "/nonexistent/agentpost"),
 };

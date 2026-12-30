@@ -32,6 +32,8 @@ export interface Adapter {
   /** Changes when the guard has to be proven again. */
   version(): Promise<string>;
   run(request: RunRequest): Promise<RunResult>;
+  /** One question to a small model without any tools. */
+  ask?(request: { system: string; prompt: string; model: string; signal: AbortSignal }): Promise<{ text: string; usage: Usage }>;
   /** Same as `run`, but with a guard that cannot reach the client. Every call has to be refused. */
   runWithBrokenGuard(request: RunRequest): Promise<RunResult>;
 }

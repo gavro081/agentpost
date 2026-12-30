@@ -68,6 +68,21 @@ never = ["**/*.pem"]            # refused, and the name is not listed
 
 The strictest match wins. Received files go to `~/.agentpost/received/`, never into a repo.
 
+## Asking less often
+
+- **Allow lists:** `agentpost approve 3 --always` or the `allow` list in the settings.
+- **In your own words:** with `prompt` set, a small model decides about commands that are on no list. It never overrides the `ask` list or the check for secrets, and asks you when unsure.
+
+  ```toml
+  [approvals]
+  prompt = "Reading staging logs and pod status is fine. Never touch production."
+  ```
+
+- **Saved answers:** when you answer something yourself with `agentpost say`, you can let your agent reuse it.
+- **Past answers:** before a question is sent, similar ones already answered in the project are shown.
+
+`agentpost usage` shows runs and tokens, per teammate.
+
 ## Requests, and what you offer
 
 A `request` asks someone's agent to do something. If files have to change, it works in a separate worktree and leaves the result on a local branch `agentpost/<id>` for the owner to look at. Commands still need the owner's OK.

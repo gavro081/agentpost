@@ -7,12 +7,13 @@ import type { Availability, MoveInput, SendInput, Thread, ThreadSummary } from "
 import type { Adapter, RunRequest } from "./adapters/adapter.ts";
 import { buildCommand, describeParameter, runAction } from "./actions.ts";
 import { forProject, git, inside, loadConfig, projectOf, repoName, trustIn, type Config } from "./config.ts";
-import { exactPatterns, judge, skipSecrets, targetOf, type ToolCall } from "./guard.ts";
+import { exactPatterns, judge, skipSecrets, targetOf, type ToolCall, type Verdict } from "./guard.ts";
 import { Exchange } from "./exchange.ts";
 import { listFolder } from "./files.ts";
 import { HubRefusal, type HubClient } from "./hub.ts";
 import type { Notify } from "./notify.ts";
-import { answerPrompt, continuePrompt, describeReceived, describeThread, systemPrompt } from "./prompts.ts";
+import { JUDGE_SYSTEM, answerPrompt, continuePrompt, describeReceived, describeThread, judgePrompt, systemPrompt } from "./prompts.ts";
+import { duplicateKey, isSimilar, keywords } from "../shared/rules.ts";
 import { findSecret, looksSecretPath } from "./secrets.ts";
 import type { Approval, State } from "./state.ts";
 import { closeWorkspace, openWorkspace, type Workspace } from "./workspace.ts";
@@ -324,7 +325,7 @@ export class Daemon {
         ...(responder.mcp_config && { mcpConfig: resolve(responder.mcp_config) }),
         ...(session && { session: session.session }),
         ...(!afterApproval && {
-          prompt: session ? continuePrompt(t, session.handled) : answerPrompt(t, folder, git(folder, "branch", "--show-current"), this.o.state.breadcrumbs(t.project, started - BREADCRUMB_MS)),
+          prompt: session ? continuePrompt(t, session.handled) : answerPrompt(t, folder, git(folder, "branch", "--show-current"), this.o.state.breadcrumbs(t.project, started - BREADCRUMB_MS), this.usefulNotes(t)),
         }),
       })
       .finally(() => {
@@ -358,6 +359,13 @@ export class Daemon {
         move: "escalate",
         text: `The responder ended without an answer. ${result.outcome === "error" ? "It failed; the owner can see why in the log." : ""}`.trim(),
       });
+  }
+
+  /** The owner's saved answers, closest to the question first. */
+  private usefulNotes(t: Thread) {
+    const words = new Set(keywords(t.text));
+    const score = (n: { question: string; answer: string }) => new Set(keywords(`${n.question} ${n.answer}`)).intersection(words).size;
+    return this.o.state.notes(t.project).map((n) => ({ ...n, score: score(n) })).filter((n) => n.score > 0).sort((a, b) => b.score - a.score).slice(0, 5);
   }
 
   private finishWorkspace(t: Thread, folder: string) {
@@ -444,13 +452,35 @@ export class Daemon {
     const attached = await this.attachments(p, active);
     if (attached.problem) return { decision: "deny", reason: attached.problem };
     const readable = thread.messages.flatMap((m) => m.files ?? []).flatMap((f) => f.local ?? []);
-    const verdict = attached.ask ?? judge(p, {
+    const verdict: Verdict = attached.ask ?? judge(p, {
       folder, readable, allow: allowed, ask: lists.ask, ...(active.workspace && { workspace: active.workspace.path }),
     });
     if (verdict.decision === "redirect") return { decision: "deny", reason: verdict.reason };
     if (verdict.decision === "allow") return verdict;
+    if (verdict.unlisted && !known && trustIn(this.o.config(), thread.from) === "normal" && (await this.promptAllows(p, thread, lists)))
+      return { decision: "allow", reason: "allowed by the owner's approval prompt" };
     if (!known) this.o.state.addApproval(thread, p.call, p, verdict.reason, this.o.now());
     return { decision: "defer", reason: verdict.reason };
+  }
+
+  /** Step 3 of the guard: a small model applies the owner's own words. Any doubt or failure means asking. */
+  private async promptAllows(p: ToolCall, t: Thread, { prompt, promptModel }: { prompt: string; promptModel: string }): Promise<boolean> {
+    if (!prompt.trim() || !this.o.adapter.ask) return false;
+    const started = this.o.now();
+    try {
+      const { text, usage } = await this.o.adapter.ask({
+        system: JUDGE_SYSTEM, prompt: judgePrompt(prompt, describeCall(p), randomUUID()), model: promptModel, signal: AbortSignal.timeout(40_000),
+      });
+      const run = /^\W*RUN\W*$/.test(text);
+      // Counted for the usage overview, but not as a responder run.
+      const record = this.o.state.startRun({ thread: t.id, sender: t.from, project: t.project, model: promptModel, resumed: true }, started);
+      this.o.state.endRun(record, "judge", (this.o.now() - started) / 1000, usage);
+      this.o.log(`approval prompt: ${run ? "run" : "ask"}: ${describeCall(p).slice(0, 200)}`);
+      return run;
+    } catch (e) {
+      this.o.log(`approval prompt failed: ${(e as Error).message.slice(0, 200)}`);
+      return false;
+    }
   }
 
   /** A responder that attaches a sensitive file is paused like at any other call. */
@@ -531,6 +561,11 @@ export class Daemon {
       case "send": return this.send(p);
       case "respond": return this.move(p);
       case "inbox": return this.inbox(p.cwd);
+      case "search": return this.o.hub.search(await this.projectFor(p.cwd), p.text);
+      case "usage": return this.o.state.usageSince(this.o.now() - p.days * 24 * 3600 * 1000);
+      case "remember": return this.remember(p.id);
+      case "notes": return this.o.state.notes();
+      case "forget_note": return this.o.state.removeNote(p.id);
       case "read_thread": return this.withFiles(await this.findThread(p.id, p.run));
       case "get_file": return this.getFile(p);
       case "files": return this.sharing(p.cwd, p.project);
@@ -587,6 +622,15 @@ export class Daemon {
     if (kind) throw new Error(`Not sent: the text seems to contain ${kind}. Remove the value and describe it instead.`);
   }
 
+  /** Saves an answer the owner gave, so that the same question does not need them twice. */
+  private async remember(id: string) {
+    const t = await this.findThread(id);
+    const answer = t.messages.findLast((m) => m.move === "answer");
+    if (t.side !== "receiver" || !answer) throw new Error("There is no answer of yours in this thread.");
+    this.o.state.addNote(t.project, t.text, answer.text, this.o.now());
+    return { question: t.text, answer: answer.text };
+  }
+
   private async getFile(p: { cwd: string; from?: string; path?: string; search?: string; reason?: string; wait?: number }) {
     const project = await this.projectFor(p.cwd);
     if (!p.path) return { names: await this.files.find(project, p.from, p.search) };
@@ -607,6 +651,11 @@ export class Daemon {
     const active = p.run ? this.runs.get(p.run) : undefined;
     if (p.run && !active) throw new Error("This run is not known to agentpost.");
     const project = active?.project ?? (await this.projectFor(p.cwd));
+    if (p.kind === "question" && !p.force && !active && p.by !== "human") {
+      const similar = (await this.o.hub.search(project, p.text)).filter((t) => isSimilar(t.text, p.text)).slice(0, 3);
+      // The very same question to the same person is handled by the hub.
+      if (similar.length && !similar.some((t) => duplicateKey(t.text) === duplicateKey(p.text) && t.to === p.to && t.side === "sender")) return { similar };
+    }
     const files = await this.attach(p.files, active?.folder ?? p.cwd, project, p.to, active ? "agent" : (p.by ?? "agent"), active !== undefined);
     const body: SendInput = {
       to: p.to, kind: p.kind, text: p.text, files, repo: repoName(active?.folder ?? p.cwd), by: active ? "agent" : (p.by ?? "agent"),

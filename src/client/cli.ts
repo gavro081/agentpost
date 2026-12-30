@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { hostname } from "node:os";
+import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
 import type { Me, Thread, ThreadSummary } from "../shared/api.ts";
 import { claude } from "./adapters/claude.ts";
@@ -31,6 +32,8 @@ Day to day
   available | hold | notify           let your agent answer, only collect, or only tell you
   say <id> <move> <text>              step in yourself: answer, decline, reply, drop, ...
   close <id> | reopen <id>            end or restart a conversation
+  remember <id> | notes [--remove <n>]   answers of yours that your agent may reuse
+  usage [days]                        responder runs and tokens, 30 days by default
   files                               what teammates can get from you, and what they got
   get <person> <path>                 get a file from a teammate
 
@@ -167,7 +170,33 @@ Any other agent that supports MCP: add a server that runs
       const usage = "say <id> <move> <text>";
       const [move, ...words] = rest;
       const t = await rpc<Thread>("respond", { id: required(a, usage), move: required(move, usage), text: required(words.length ? words.join(" ") : undefined, usage), by: "human" });
-      return console.log(`Sent. The thread is now: ${t.status}.`);
+      console.log(`Sent. The thread is now: ${t.status}.`);
+      if (move !== "answer" || t.side !== "receiver") return;
+      if (!process.stdin.isTTY) return console.log(`To let your agent reuse this answer: agentpost remember ${short(t.id)}`);
+      const ask = createInterface({ input: process.stdin, output: process.stdout });
+      const yes = /^y/i.test(await ask.question("May your agent reuse this answer next time? [y/N] "));
+      ask.close();
+      if (yes) await rpc("remember", { id: t.id });
+      return;
+    }
+    case "remember": {
+      const n = await rpc<{ answer: string }>("remember", { id: required(a, "remember <id>") });
+      return console.log(`Your agent may reuse: ${clean(n.answer).slice(0, 200)}`);
+    }
+    case "notes": {
+      if (values.remove !== undefined) return console.log((await rpc("forget_note", { id: Number(values.remove) })) ? "Removed." : "There is no such note.");
+      const notes = await rpc<{ id: number; project: string; question: string; answer: string; at: number }[]>("notes");
+      return console.log(notes.map((n) => `${n.id}  ${n.project}, ${new Date(n.at).toLocaleDateString()}\n   Q: ${clean(n.question).slice(0, 200)}\n   A: ${clean(n.answer).slice(0, 400)}`).join("\n") || "No saved answers yet.");
+    }
+    case "usage": {
+      const days = Number(a ?? 30);
+      if (!(days > 0)) throw new Error("Usage: agentpost usage [days]");
+      const rows = await rpc<{ sender: string; model: string; runs: number; input: number; cached: number; output: number }[]>("usage", { days });
+      if (!rows.length) return console.log(`No responder runs in the last ${days} days.`);
+      const n = (x: number) => x.toLocaleString("en").padStart(12);
+      console.log(`Last ${days} days\n${"for".padEnd(16)}${"model".padEnd(20)}${"runs".padStart(6)}${"input".padStart(12)}${"from cache".padStart(12)}${"output".padStart(12)}`);
+      for (const x of rows) console.log(`${x.sender.slice(0, 15).padEnd(16)}${x.model.slice(0, 19).padEnd(20)}${String(x.runs).padStart(6)}${n(x.input)}${n(x.cached)}${n(x.output)}`);
+      return;
     }
     case "files": {
       const f = await rpc<{ project: string; folders: string[]; files: { path: string; decision: string; reason: string }[]; given: { receiver: string; name: string; at: number }[] }>(

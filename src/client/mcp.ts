@@ -5,7 +5,7 @@ import { z } from "zod";
 import type { Member, SendResult, SharedName, Thread, ThreadSummary } from "../shared/api.ts";
 import { callDaemon, ensureDaemon } from "./local.ts";
 import type { FetchResult } from "./exchange.ts";
-import { ON_ARRIVAL, describeThread } from "./prompts.ts";
+import { ON_ARRIVAL, describeSimilar, describeThread } from "./prompts.ts";
 
 export async function serveMcp() {
   // Set when this is a responder's tool server.
@@ -35,7 +35,9 @@ export async function serveMcp() {
       force: z.boolean().optional().describe("Ask again although the same question was already asked, for example because the old answer may be out of date."),
     },
   }, async (p) => {
-    const { thread, duplicate, waiting } = await call<SendResult & { waiting: boolean }>("send", p);
+    const result = await call<(SendResult & { waiting: boolean }) | { similar: Thread[] }>("send", p);
+    if ("similar" in result) return reply(describeSimilar(result.similar, Date.now()));
+    const { thread, duplicate, waiting } = result;
     const id = thread.id.slice(0, 8);
     const before = duplicate ? "This was asked before; here is that thread. Use force=true if it may be out of date.\n" : "";
     if (p.kind === "note") return reply(`${before}Note delivered (thread ${id}).`);
@@ -64,9 +66,16 @@ export async function serveMcp() {
   });
 
   server.registerTool("read_thread", {
-    description: "Read a whole thread.",
-    inputSchema: { thread: z.string().describe("Thread id, or its first characters") },
-  }, async ({ thread }) => reply(JSON.stringify(await call("read_thread", { id: thread }), null, 1)));
+    description: run ? "Read a whole thread." : "Read a whole thread, or search what was answered before in this project.",
+    inputSchema: {
+      thread: z.string().optional().describe("Thread id, or its first characters"),
+      ...(run ? {} : { search: z.string().optional().describe("Words to look for in answered threads") }),
+    },
+  }, async (p: { thread?: string; search?: string }) => {
+    if (!p.search || run) return reply(JSON.stringify(await call("read_thread", { id: p.thread }), null, 1));
+    const found = await call<Thread[]>("search", { text: p.search });
+    return reply(found.length ? found.map(describeThread).join("\n\n") : "Nothing found.");
+  });
 
   if (!run)
     server.registerTool("get_file", {
