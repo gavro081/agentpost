@@ -9,6 +9,8 @@ import type { Row, Store } from "./store.ts";
 /** Without activity for this long, an item no longer causes warnings, and later disappears. */
 const STALE_MS = 3 * 24 * 60 * 60 * 1000;
 const GONE_MS = 30 * 24 * 60 * 60 * 1000;
+/** The clocks of the hub, the host and the clients differ, and links are often added right after a merge. */
+const MARGIN_MS = 5 * 60 * 1000;
 /** Files that everyone touches, so they say nothing about overlapping work. */
 const SHARED_FILES = /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|Cargo\.lock|go\.sum|poetry\.lock|uv\.lock|Gemfile\.lock|composer\.lock|CHANGELOG(\.\w+)?)$/i;
 
@@ -45,22 +47,32 @@ export class Board {
         const paths = JSON.stringify([...new Set(i.paths)].sort());
         if (old) {
           seen.push(old.id);
+          this.store.run("INSERT OR IGNORE INTO seen_on VALUES (?, ?)", old.id, c.device);
           if (old.status === "done" && i.changed <= old.updated) continue;
-          this.store.run("UPDATE work SET paths = ?, device = ?, updated = max(updated, ?), status = 'active' WHERE id = ?",
-            paths, c.device, Math.min(i.changed, this.h.now()), old.id);
+          this.store.run("UPDATE work SET paths = ?, updated = max(updated, ?), status = 'active' WHERE id = ?",
+            paths, Math.min(i.changed, this.h.now()), old.id);
         } else {
-          seen.push(Number(this.store.run(
-            "INSERT INTO work (project, account, device, repo, branch, paths, status, created, updated) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)",
-            projectId, c.account, c.device, i.repo, i.branch, paths, this.h.now(), Math.min(i.changed, this.h.now())).lastInsertRowid));
+          // An old branch that was merged long ago and is checked out again is nothing new.
+          const merged = this.store.one(
+            "SELECT max(q.merged) AS at FROM requests q JOIN repos r ON r.id = q.repo WHERE r.project = ? AND r.name = ? AND q.branch = ? AND q.merged >= ?",
+            projectId, i.repo, i.branch, i.changed)?.at as number | null | undefined;
+          const id = this.store.nextId("work");
+          this.store.run(
+            "INSERT INTO work (id, project, account, repo, branch, paths, status, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            id, projectId, c.account, i.repo, i.branch, paths, merged ? "done" : "active", this.h.now(), merged || Math.min(i.changed, this.h.now()));
+          this.store.run("INSERT INTO seen_on VALUES (?, ?)", id, c.device);
+          seen.push(id);
         }
       }
       // Changes that are gone were merged, dropped or are on a branch that is not checked out now.
-      for (const w of this.store.all("SELECT * FROM work WHERE project = ? AND device = ?", projectId, c.device)) {
+      for (const w of this.store.all("SELECT w.* FROM work w JOIN seen_on s ON s.work = w.id WHERE w.project = ? AND s.device = ?", projectId, c.device)) {
         if (seen.includes(w.id)) continue;
+        this.store.run("DELETE FROM seen_on WHERE work = ? AND device = ?", w.id, c.device);
+        // Another of this person's devices still has it.
+        if (this.store.one("SELECT 1 FROM seen_on WHERE work = ?", w.id)) continue;
         // Work that waits for a review is often no longer checked out.
         const open = this.store.one(`SELECT 1 FROM work w WHERE w.id = ? AND EXISTS (SELECT 1 ${REQUEST})`, w.id);
         if (w.goal === null && (!open || w.status === "done")) this.remove(w.id);
-        else this.store.run("UPDATE work SET device = NULL WHERE id = ?", w.id);
       }
       for (const id of seen) this.findOverlaps(id, notify);
       for (const w of this.store.all("SELECT id FROM work WHERE updated < ?", this.h.now() - GONE_MS)) this.remove(w.id);
@@ -73,11 +85,11 @@ export class Board {
     return this.h.write((notify) => {
       const now = this.h.now();
       this.store.run(
-        `INSERT INTO work (project, account, repo, branch, goal, approach, areas, paths, status, created, updated)
-         VALUES (?, ?, ?, ?, ?, ?, ?, '[]', 'active', ?, ?)
+        `INSERT INTO work (id, project, account, repo, branch, goal, approach, areas, paths, status, created, updated)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', 'active', ?, ?)
          ON CONFLICT (project, account, repo, branch) DO UPDATE SET goal = excluded.goal, approach = excluded.approach, areas = excluded.areas,
            status = 'active', updated = excluded.updated`,
-        projectId, c.account, input.repo, input.branch, input.goal, input.approach ?? null, JSON.stringify(input.areas), now, now);
+        this.store.nextId("work"), projectId, c.account, input.repo, input.branch, input.goal, input.approach ?? null, JSON.stringify(input.areas), now, now);
       const { id } = this.store.one("SELECT id FROM work WHERE project = ? AND account = ? AND repo = ? AND branch = ?", projectId, c.account, input.repo, input.branch)!;
       this.findOverlaps(id, notify);
       const others = this.list(c, project).filter((w) => w.repo === input.repo && w.person !== c.accountName && !w.stale);
@@ -108,7 +120,7 @@ export class Board {
          SELECT 1 FROM work w JOIN memberships m ON m.project = w.project AND m.account = w.account
          WHERE w.project = r.project AND w.repo = r.name COLLATE NOCASE AND w.branch = q.branch AND w.status = 'active')
        ORDER BY q.updated DESC LIMIT 200`, this.h.project(c, project), this.h.now() - GONE_MS)
-      .map((q) => ({ repo: q.repo_name, number: q.number, title: q.title, author: q.author, url: q.url, updatedAt: q.updated }));
+      .map((q) => ({ repo: q.repo_name, number: q.number, title: q.title, author: q.author, url: q.url, updatedAt: q.updated, fork: q.branch === null }));
   }
   usesHost(features: string): boolean {
     const f = FeaturesBody.parse(JSON.parse(features));
@@ -118,21 +130,26 @@ export class Board {
   fromHost(repo: number, found: HostRequest[]) {
     this.h.write(() => {
       const r = this.store.one("SELECT * FROM repos WHERE id = ?", repo)!;
-      for (const q of found) {
-        const before = this.store.one("SELECT state FROM requests WHERE repo = ? AND number = ?", repo, q.number)?.state;
+      const before = new Map(found.map((q) => [q.number, this.store.one("SELECT state FROM requests WHERE repo = ? AND number = ?", repo, q.number)?.state]));
+      for (const q of found)
         this.store.run(
-          `INSERT INTO requests (repo, number, title, author, url, branch, state, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO requests (repo, number, title, author, url, branch, state, updated, merged) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT DO UPDATE SET title = excluded.title, author = excluded.author, url = excluded.url, branch = excluded.branch,
-             state = excluded.state, updated = excluded.updated`,
-          repo, q.number, q.title, q.author, q.url, q.branch, q.state, q.updatedAt);
+             state = excluded.state, updated = excluded.updated, merged = excluded.merged`,
+          repo, q.number, q.title, q.author, q.url, q.branch, q.state, q.updatedAt, q.mergedAt);
+      for (const q of found) {
+        if (q.branch === null || q.state === "open" || before.get(q.number) === q.state) continue;
+        // The branch can have another one, for example after a backport.
+        if (this.store.one("SELECT 1 FROM requests WHERE repo = ? AND branch = ? AND state = 'open'", repo, q.branch)) continue;
         // Work on that branch from after the merge is something new.
-        if (q.state === "merged" && before !== "merged" && q.branch !== null)
+        if (q.state === "merged")
           this.store.run(
             "UPDATE work SET status = 'done', updated = max(updated, ?) WHERE project = ? AND repo = ? COLLATE NOCASE AND branch = ? AND status = 'active' AND updated <= ?",
-            q.mergedAt, r.project, r.name, q.branch, q.mergedAt);
+            q.mergedAt, r.project, r.name, q.branch, q.mergedAt! + MARGIN_MS);
         // It was only still here because of its merge request.
-        if (q.state === "closed" && before === "open" && q.branch !== null)
-          for (const w of this.store.all("SELECT id FROM work WHERE project = ? AND repo = ? COLLATE NOCASE AND branch = ? AND goal IS NULL AND device IS NULL", r.project, r.name, q.branch))
+        else if (before.get(q.number) === "open")
+          for (const w of this.store.all(
+            "SELECT id FROM work WHERE project = ? AND repo = ? COLLATE NOCASE AND branch = ? AND goal IS NULL AND id NOT IN (SELECT work FROM seen_on)", r.project, r.name, q.branch))
             this.remove(w.id);
       }
       this.store.run("UPDATE repos SET seen = max(seen, ?) WHERE id = ?", Math.max(...found.map((q) => q.updatedAt)), repo);

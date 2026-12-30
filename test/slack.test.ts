@@ -32,7 +32,7 @@ beforeEach(async () => {
     calls.push({ method, token: req.headers.authorization!.slice(7), body: JSON.parse(body) });
     const { port } = server.address() as AddressInfo;
     const extra = method === "apps.connections.open" ? { url: `ws://127.0.0.1:${port}/link` } : { channel: "D1", ts: `ts${calls.length}` };
-    res.end(JSON.stringify(failing === method ? { ok: false, error: "invalid_auth" } : { ok: true, ...extra }));
+    res.end(JSON.stringify(failing === method || (failing && failing === JSON.parse(body).ts) ? { ok: false, error: failing === method ? "invalid_auth" : "message_not_found" } : { ok: true, ...extra }));
   });
   server.on("upgrade", (req, socket) => {
     const accept = createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
@@ -128,4 +128,31 @@ it("reports wrong tokens during setup", async () => {
   failing = "chat.postMessage";
   await expect(helloSlack(settings, api)).rejects.toThrow(/invalid_auth/);
   expect(() => checkSlack({ user: "ana", app_token: "xapp-1", bot_token: "xoxb-1" })).toThrow(/member ID/);
+});
+
+it("does not offer to approve a question that is cut, and finds secrets in all of it", async () => {
+  const start = (id: string, text: string) => {
+    state.addApproval({ id, from: "ana", project: "shop", text }, "start", { tool: "start", input: {} }, "you want to be asked", 1000);
+    return state.approvalFor(id, "start")!;
+  };
+  await slack.ask(start("t2", `${"look at this ".repeat(200)}AND THEN delete the staging namespace`));
+  let sent = JSON.stringify(posts().at(-1)!.body);
+  expect(sent).toContain("…");
+  expect(sent).not.toContain('"approve"');
+  await slack.ask(start("t3", `${"x ".repeat(295)}glpat-abcdefghijklmnopqrstuv`));
+  sent = JSON.stringify(posts().at(-1)!.body);
+  expect(sent).not.toContain("glpat");
+  await slack.ask(start("t4", "is staging up?"));
+  expect(JSON.stringify(posts().at(-1)!.body)).toContain('"approve"');
+});
+it("a message that is gone does not hold up the others", async () => {
+  const [a, b] = [approval("make a", 1), approval("make b", 2)];
+  await slack.ask(a);
+  await slack.ask(b);
+  failing = state.chatMessages()[0]!.ts;
+  state.decide(a.id, "approved");
+  state.decide(b.id, "approved");
+  await slack.sync();
+  expect(calls.filter((c) => c.method === "chat.update")).toHaveLength(2);
+  expect(state.chatMessages()).toEqual([]);
 });

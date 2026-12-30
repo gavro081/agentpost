@@ -120,8 +120,21 @@ CREATE TABLE comments (
 );
 `;
 
+/** Numbers that are never given out twice, which devices show which work, and which device opened a web session. */
+const NUMBERS = `
+CREATE TABLE last_ids (kind TEXT PRIMARY KEY, id INTEGER NOT NULL);
+INSERT INTO last_ids SELECT 'devices', coalesce(max(id), 0) FROM devices;
+INSERT INTO last_ids SELECT 'repos', coalesce(max(id), 0) FROM repos;
+INSERT INTO last_ids SELECT 'work', coalesce(max(id), 0) FROM work;
+CREATE TABLE seen_on (work INTEGER NOT NULL REFERENCES work ON DELETE CASCADE, device INTEGER NOT NULL, PRIMARY KEY (work, device));
+INSERT INTO seen_on SELECT id, device FROM work WHERE device IS NOT NULL;
+ALTER TABLE work DROP COLUMN device;
+ALTER TABLE web_access ADD COLUMN device INTEGER;
+ALTER TABLE requests ADD COLUMN merged INTEGER;
+`;
+
 /** Each entry moves the database one version forward. Never edit an entry that has been released. */
-const MIGRATIONS = [SCHEMA, FILES, PROFILES, ANSWERS, WEB, BOARD, DEVICES, HOST];
+const MIGRATIONS = [SCHEMA, FILES, PROFILES, ANSWERS, WEB, BOARD, DEVICES, HOST, NUMBERS];
 
 export type Row = Record<string, any>;
 
@@ -147,6 +160,11 @@ export class Store {
   }
   run(sql: string, ...args: SQLInputValue[]) {
     return this.db.prepare(sql).run(...args);
+  }
+
+  /** A new number, also when the newest one has been deleted. Old ones can still be remembered elsewhere. */
+  nextId(kind: "devices" | "repos" | "work"): number {
+    return this.one("UPDATE last_ids SET id = id + 1 WHERE kind = ? RETURNING id", kind)!.id;
   }
 
   transaction<T>(work: () => T): T {

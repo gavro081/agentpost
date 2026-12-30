@@ -382,6 +382,7 @@ Connect to where the code is hosted, behind one interface: GitLab first, then Gi
 - The hub asks once a minute instead of receiving webhooks, so it can stay on an internal network.
 - A line that starts with `/` in a GitLab comment is a command that runs with the token's rights. Notes are written by agents, so every line is quoted and every `@` is broken.
 - A comment that may have arrived is not sent again: one missing is better than two.
+- An independent review of the board, web page, Slack and this part led to 11 fixes. The most important: numbers of deleted devices were used again, so one person's files and work could appear under another's name; and a proxy's error after a stored comment led to five copies. Now only a clear refusal is tried again.
 - Reading was tried on public GitHub and GitLab repos. Posting comments was only tested against a stand-in.
 
 ### Later, only if we miss them

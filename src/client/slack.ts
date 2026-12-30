@@ -61,15 +61,18 @@ export class Slack implements Chat {
   /** Sends one approval with two buttons. */
   async ask(a: Approval) {
     const what = visible(this.o.describe(a));
-    const why = visible(`Because they asked: ${a.asked.replace(/\s+/g, " ").slice(0, 600)}\nAsks you because: ${a.reason}`);
-    const secret = findSecret(`${what}\n${why}`);
+    const asked = visible(a.asked.replace(/\s+/g, " "));
+    const secret = findSecret(`${what}\n${asked}\n${a.reason}`);
+    // To let an agent start is to approve the question itself.
+    const long = asked.length > (a.tool === "start" ? 1500 : 600);
+    const why = `Because they asked: ${long ? `${asked.slice(0, 600)}…` : asked}\nAsks you because: ${visible(a.reason).slice(0, 300)}`;
     const title = visible(`${a.sender} in ${a.project} needs your OK`).slice(0, 140);
-    const complete = !secret && what.length <= MAX_TEXT;
-    const body = secret ? `The details are not shown here, because they seem to contain ${secret}.` : complete ? what : `${what.slice(0, 1000)}…`;
+    const complete = !secret && what.length <= MAX_TEXT && !(a.tool === "start" && long);
+    const body = secret ? `The details are not shown here, because they seem to contain ${secret}.` : what.length <= MAX_TEXT ? what : `${what.slice(0, 1000)}…`;
     const blocks: object[] = [
       { type: "header", text: plain(title) },
       { type: "section", text: plain(body) },
-      ...(secret ? [] : [{ type: "context", elements: [plain(why.slice(0, 1900))] }]),
+      ...(secret ? [] : [{ type: "context", elements: [plain(why)] }]),
       complete
         ? { type: "actions", elements: [button("approve", "Approve once", "primary"), button("refuse", "Refuse", "danger")] }
         : { type: "context", elements: [plain(`Decide on your computer: agentpost approve ${a.id}`)] },
@@ -82,11 +85,15 @@ export class Slack implements Chat {
     for (const m of this.o.state.chatMessages()) {
       const a = this.current(m);
       if (a?.status === "pending") continue;
-      await this.close(m, a ? { approved: "Approved", refused: "Refused", expired: "Nobody answered in time" }[a.status] : "No longer needed");
+      // One that cannot be changed must not hold up the others.
+      await this.close(m, a ? { approved: "Approved", refused: "Refused", expired: "Nobody answered in time" }[a.status] : "No longer needed").catch((e: Error) => {
+        this.o.log(`slack: ${e.message}`);
+        if (/message_not_found|cant_update_message|channel_not_found|edit_window_closed|is_inactive/.test(e.message)) this.o.state.removeChatMessage(m.ts);
+      });
     }
   }
 
-  /** Ids of approvals can be used again, so the time must match as well. */
+  /** The time must match as well, for messages from before approvals had numbers of their own. */
   private current(m: { approval: number; created: number }): Approval | undefined {
     const a = this.o.state.approval(m.approval);
     return a?.created === m.created ? a : undefined;

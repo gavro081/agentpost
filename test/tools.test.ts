@@ -173,7 +173,7 @@ describe("an agent that cannot pause", () => {
     const said: string[] = [];
     ben.script = async (r) => {
       await expect(use(ben, r, "Bash", { command: "ls" })).rejects.toThrow(/no tool/);
-      for (let i = 0; i < 40; i++) said.push(await text(ben, r, "list_files", { pattern: "*" }));
+      for (let i = 0; i < 40; i++) said.push(await text(ben, r, "read_file", { file_path: "none.txt" }));
       await answer(ben, r, "done");
     };
     await ask(ana, "ben", "please");

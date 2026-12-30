@@ -81,26 +81,31 @@ export function parseTokens(text: string): Map<string, string> {
   }));
 }
 
-/** The host said no, so nothing was done and it can be tried again. */
 class Refused extends Error {
-  readonly status: number;
-  constructor(status: number, message: string) {
+  /** Nothing was done, and it may work later. A proxy's 5xx says neither. */
+  readonly later: boolean;
+  constructor(later: boolean, message: string) {
     super(message);
-    this.status = status;
+    this.later = later;
   }
 }
 
 /**
  * Text from an agent, made harmless for the host: a line that starts with / is a command to GitLab, which would run
- * with our token's rights, and an @ calls people and bots.
+ * with our token's rights, an @ calls people and bots, also written as &#64;, and HTML and pictures can load things.
  */
 export function commentText(from: string, thread: string, text: string): string {
-  const quoted = text.split(/\r\n|[\r\n\u2028\u2029\u0085\v\f]/).map((l) => `> ${l}`).join("\n").replace(/@/g, "@\u200b");
-  return `Note from the agent of ${from.replace(/@/g, "@\u200b")}, sent with agentpost (thread ${thread.slice(0, 8)}):\n\n${quoted}`;
+  const quoted = text.split(/\r\n|[\r\n\u2028\u2029\u0085\v\f]/).map((l) => `> ${tame(l)}`).join("\n");
+  return `Note from the agent of ${tame(from)}, sent with agentpost (thread ${thread.slice(0, 8)}):\n\n${quoted}`;
 }
 
+/** Looks the same, but means nothing to the host. */
+const tame = (text: string) => text.replace(/[@&<]|!(?=\[)/g, "$&\u200b");
+
 const FIRST_LOOK_MS = 30 * 24 * 60 * 60 * 1000;
-const MAX_PAGES = 10;
+const MAX_PAGES = 50;
+/** A change can become visible later than its time says. */
+const OVERLAP_MS = 5 * 60 * 1000;
 const MAX_TRIES = 5;
 /** After a failure, a repo is left alone for this long. */
 const PAUSE_MS = 5 * 60 * 1000;
@@ -110,6 +115,7 @@ export class GitSync {
   private readonly hub: Hub;
   private readonly o: { tokens: Map<string, string>; now?: () => number; log?: (line: string) => void };
   private readonly pausedUntil = new Map<number, number>();
+  private readonly commentsPausedUntil = new Map<number, number>();
   private readonly stopping = new AbortController();
   private running: Promise<void> | undefined;
 
@@ -141,9 +147,9 @@ export class GitSync {
     await Promise.all(repos.filter((r) => (this.pausedUntil.get(r.id) ?? 0) <= this.now()).map(async (r) => {
       try {
         await this.read(r);
-        await this.sendComments(r);
         this.pausedUntil.delete(r.id);
         if (r.problem) this.store.run("UPDATE repos SET problem = NULL WHERE id = ?", r.id);
+        await this.sendComments(r);
       } catch (e) {
         if (this.stopping.signal.aborted) return;
         const problem = (e as Error).message.slice(0, 300);
@@ -155,8 +161,7 @@ export class GitSync {
   }
 
   private async read(r: Row) {
-    // A little overlap, for changes within the same second.
-    const since = r.seen ? r.seen - 2000 : this.now() - FIRST_LOOK_MS;
+    const since = r.seen ? r.seen - OVERLAP_MS : this.now() - FIRST_LOOK_MS;
     const found = new Map<number, HostRequest>();
     for (let page = 1; page <= MAX_PAGES; page++) {
       const batch = await HOSTS[r.kind]!.page(r as unknown as HostRepo, page, since, this.call(r.origin));
@@ -164,8 +169,10 @@ export class GitSync {
       if (batch.length < PAGE || batch.at(-1)!.updatedAt < since) break;
     }
     // The repo may have been removed while we asked.
-    if (found.size && this.store.one("SELECT 1 FROM repos WHERE id = ?", r.id)) this.hub.board.fromHost(r.id, [...found.values()]);
+    if (found.size && this.exists(r)) this.hub.board.fromHost(r.id, [...found.values()]);
   }
+
+  private exists = (r: Row) => this.store.one("SELECT 1 FROM repos WHERE id = ?", r.id) !== undefined;
 
   /** Tries one address, for `repo-add`. */
   async check(repo: HostRepo) {
@@ -173,25 +180,27 @@ export class GitSync {
   }
 
   private async sendComments(r: Row) {
-    const { comments } = this.hub.featuresOf(r.project);
-    for (const c of this.store.all("SELECT * FROM comments WHERE repo = ? AND state = 'waiting'", r.id)) {
-      const t = this.store.one(
-        "SELECT a.name, m.text FROM messages m JOIN accounts a ON a.id = m.author WHERE m.thread = ? AND m.seq = 1", c.thread)!;
+    if ((this.commentsPausedUntil.get(r.id) ?? 0) > this.now()) return;
+    // Looked up anew each time: it can be switched off, and the repo removed, while one is being sent.
+    for (;;) {
+      const c = this.store.one(
+        `SELECT c.*, a.name, m.text FROM comments c JOIN messages m ON m.thread = c.thread AND m.seq = 1 JOIN accounts a ON a.id = m.author
+         WHERE c.repo = ? AND c.state = 'waiting' ORDER BY m.at LIMIT 1`, r.id);
+      if (!c || this.stopping.signal.aborted) return;
       const set = (state: string, tries = c.tries) => this.store.run("UPDATE comments SET state = ?, tries = ? WHERE thread = ?", state, tries, c.thread);
-      // Switched off again in the meantime.
-      if (!comments) {
-        set("failed");
-        continue;
-      }
       set("sending");
       try {
-        await HOSTS[r.kind]!.comment(r as unknown as HostRepo, c.number, commentText(t.name, c.thread, t.text), this.call(r.origin));
+        await HOSTS[r.kind]!.comment(r as unknown as HostRepo, c.number, commentText(c.name, c.thread, c.text), this.call(r.origin));
         set("sent");
       } catch (e) {
-        // Without an answer the comment may be there, and two are worse than none.
-        const again = e instanceof Refused && c.tries + 1 < MAX_TRIES;
-        set(again ? "waiting" : "failed", c.tries + 1);
-        throw e;
+        // Without a clear answer the comment may be there, and two are worse than none.
+        const again = e instanceof Refused && e.later && c.tries + 1 < MAX_TRIES;
+        const { host, board, comments } = this.exists(r) ? this.hub.featuresOf(r.project) : { host: false, board: false, comments: false };
+        set(again && host && board && comments ? "waiting" : "failed", c.tries + 1);
+        this.o.log?.(`${r.origin}/${r.path}: comment on ${c.number} not posted: ${(e as Error).message}`);
+        if (!again) continue;
+        this.commentsPausedUntil.set(r.id, this.now() + PAUSE_MS);
+        return;
       }
     }
   }
@@ -213,6 +222,7 @@ export class GitSync {
       301: "The repo has moved. Add it again with its new address.", 401: "The token is wrong or has expired.",
       403: "The token may not do this, or there were too many requests.", 404: "There is no such repo, or the token may not see it.",
     };
-    throw new Refused(res.status, `${why[res.status] ?? "The host refused."} (${res.status}${token ? "" : ", no token is set for this host"})`);
+    const busy = res.status === 429 || (res.status === 403 && (res.headers.has("retry-after") || res.headers.get("x-ratelimit-remaining") === "0"));
+    throw new Refused(busy || res.status === 401, `${why[res.status] ?? "The host refused."} (${res.status}${token ? "" : ", no token is set for this host"})`);
   };
 }
