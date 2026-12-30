@@ -108,6 +108,16 @@ You can decide about approvals from your phone, through direct messages from a S
 
 Only your own clicks count. Use one app per person and computer, because Slack gives each click to just one of an app's connections. The command or file name and the reason are sent to Slack, so your workspace's admins may be able to read them. If they seem to contain a secret, or are too long to show in full, the message has no buttons and you decide on your computer. `agentpost slack off` ends it.
 
+## Pings in Discord
+
+Your client can write in a Discord channel when something needs you: an approval, a decision, or an answer that came after your agent stopped waiting.
+
+1. In Discord, open the channel's settings, then *Integrations*, *Webhooks*, create one and copy its URL. Whoever has this URL can post in the channel, so keep it to yourself.
+2. To be mentioned, switch on *Developer Mode* under *Advanced* in your settings, then right-click your name and choose *Copy User ID*.
+3. Run `agentpost discord` and paste both. For a role, put `&` before its ID.
+
+The message says who it is about, the project and the command to run, but not what was written or which command waits for you. You decide on your computer. Pings come from your computer, so there are none while it is off or asleep. `agentpost discord off` ends it.
+
 ## The work board
 
 Your client reads from local git which branches you have checked out and which files changed on them, and shows this to your project: `agentpost work`, or the Board tab of the web page. Only branch names and file paths are sent, never file contents. If a teammate changes the same files on another branch, you are both told once, and so are your agents in their next turn. Work without changes for 3 days causes no warnings.
