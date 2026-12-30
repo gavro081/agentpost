@@ -12,6 +12,8 @@ export interface RunRequest {
   session?: string;
   model: string;
   turns: number;
+  /** A worktree in which files may be changed. Without it, the agent gets no tools for changing files. */
+  workspace?: string;
   mcpConfig?: string;
   signal: AbortSignal;
 }

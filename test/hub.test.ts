@@ -153,6 +153,37 @@ describe("threads", () => {
   });
 });
 
+describe("capabilities", () => {
+  const profile = (who: string, helps: string[]) => call(who, "PUT", "/projects/shop/profile", { helps, actions: [] });
+  it("a message can go to whoever offers something", async () => {
+    await profile("ben", ["Staging infra", "production logs (read)"]);
+    expect((await send("ana", "staging infra", "is it up?")).body.thread.to).toBe("ben");
+    expect((await send("ana", "production logs", "errors?")).body.thread.to).toBe("ben");
+    expect((await send("ana", "billing", "x")).body.message).toContain("ben (Staging infra, production logs (read))");
+    expect((await send("ben", "staging infra", "x")).status).toBe(404);
+    expect((await call("eve", "PUT", "/projects/shop/profile", { helps: [], actions: [] })).status).toBe(404);
+  });
+  it("prefers someone who is online", async () => {
+    tokens.cat = admin.login(admin.createAccount("cat"), "laptop").token;
+    admin.addMember("shop", "cat");
+    await profile("ben", ["infra"]);
+    await profile("cat", ["infra"]);
+    const base = await app.listen({ port: 0, host: "127.0.0.1" });
+    const stop = new AbortController();
+    await fetch(`${base}/events`, { headers: { authorization: `Bearer ${tokens.cat}` }, signal: stop.signal });
+    expect((await send("ana", "infra", "x")).body.thread.to).toBe("cat");
+    stop.abort();
+  });
+  it("actions run anew each time, up to a limit", async () => {
+    const run = () => send("ana", "ben", "logs", { kind: "request", action: { name: "logs", params: {} } });
+    expect((await run()).body.duplicate).toBe(false);
+    expect((await run()).body.duplicate).toBe(false);
+    expect((await send("ana", "ben", "logs", { kind: "question", action: { name: "logs" } })).status).toBe(400);
+    for (let i = 2; i < LIMITS.actionsPerHour; i++) await run();
+    expect((await run()).body.code).toBe("limit");
+  });
+});
+
 describe("files", () => {
   const request = (who: string, from: string, path = "local/app.json") => call(who, "POST", "/projects/shop/files/request", { from, path });
   it("a requested file goes to the one who asked, and is then forgotten", async () => {

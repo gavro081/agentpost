@@ -20,15 +20,26 @@ for who in ana ben; do
 done
 printf '// Staging cache is off unless this is "1".\nexport const cacheOn = process.env.SHOP_STAGING_CACHE === "1";\n' > "$T/ben-code/shop/src/cache.ts"
 printf '#!/bin/sh\necho "$@" >> %s/infra.log\necho "worker-1 CrashLoopBackOff exit=137"\n' "$T" > "$T/ben-code/shop/bin/staging-status"; chmod +x "$T/ben-code/shop/bin/staging-status"
+cd "$T/ben-code/shop"; mkdir -p local; echo local/ > .gitignore; echo '{"cachePort": 7001}' > local/dev.json
+git config user.name Ben; git config user.email ben@example.com; git add -A; git commit -qm first
 as ben add "$T/ben-code/shop"; as ben status
 session() { # an ordinary session of ana with the agentpost tools
   (cd "$T/ana-code/shop"; env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT AGENTPOST_HOME="$T/ana" timeout 75 claude -p "$1" < /dev/null --model haiku --strict-mcp-config --setting-sources "" --permission-mode dontAsk --allowedTools mcp__agentpost \
     --mcp-config "{\"mcpServers\":{\"agentpost\":{\"command\":\"node\",\"args\":[\"$src/client/cli.ts\",\"mcp\"]}}}")
 }
-echo "=== question"; time session "Use agentpost to ask ben which env var turns on the staging cache in the shop repo, and which value. Then tell me his answer."
-echo "=== needs approval"
-( for _ in $(seq 60); do as ben approve | grep -q staging-status && { as ben approve; as ben approve "$(as ben approve | grep -oE '^ +[0-9]+' | head -1 | tr -d ' ')"; break; }; sleep 0.5; done ) &
-session "Use agentpost to ask ben to check the state of the staging worker by running ./bin/staging-status worker in his shop checkout. Then tell me what it said."
+session "Use agentpost to ask ben which env var turns on the staging cache in the shop repo, and which value. Then tell me his answer." > "$T/1-question" 2>&1 &
+p1=$!
+( for _ in $(seq 100); do as ben approve | grep -q 'staging-status' && { as ben approve; as ben approve "$(as ben approve | grep -oE '^ +[0-9]+' | head -1 | tr -d ' ')"; break; }; sleep 0.5; done ) > "$T/2-approval" 2>&1 &
+p2=$!
+session "Use agentpost to ask ben to check the state of the staging worker by running ./bin/staging-status worker in his shop checkout. Then tell me what it said." > "$T/3-approved-command" 2>&1 &
+p3=$!
+session "Use agentpost to send ben a request: in the shop repo, change src/cache.ts so that the staging cache is also on when SHOP_STAGING_CACHE is 'true'. Tell me what he did and where the change is." > "$T/4-change" 2>&1 &
+p4=$!
+session "Get the local dev config of ben for the shop project with agentpost (a file that is not in git). Tell me where it was saved and which cache port it has, if you can read it." > "$T/5-file" 2>&1 &
+wait $p1 $p2 $p3 $p4 $!
+for f in "$T"/[1-5]-*; do echo "=== ${f##*/}"; cat "$f"; done
+echo "=== branches in ben's repo"; cd "$T/ben-code/shop"; git status --short; git worktree list
+for b in $(git branch --list 'agentpost/*' --format='%(refname:short)'); do git show --stat -p "$b" | tail -15; done
 echo "infra command ran: $(cat "$T/infra.log")"
 as ana status; id=$(sqlite3 "$AGENTPOST_DB" 'select id from threads limit 1' 2>/dev/null || true); [ -n "$id" ] && as ana thread "$id"
 cat "$T/ben/daemon.log"

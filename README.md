@@ -68,6 +68,30 @@ never = ["**/*.pem"]            # refused, and the name is not listed
 
 The strictest match wins. Received files go to `~/.agentpost/received/`, never into a repo.
 
+## Requests, and what you offer
+
+A `request` asks someone's agent to do something. If files have to change, it works in a separate worktree and leaves the result on a local branch `agentpost/<id>` for the owner to look at. Commands still need the owner's OK.
+
+For things people ask for often, define a **named action**. It runs directly, with no agent and no approval, because defining it was the approval:
+
+```toml
+[projects.shop]
+can_help_with = ["staging infra", "production logs (read)"]
+
+[projects.shop.actions.staging-logs]
+description = "Recent logs of a staging service"
+command = ["kubectl", "logs", "deploy/{service}", "-n", "staging", "--since={minutes}m"]
+parameters = { service = ["web", "worker"], minutes = "[0-9]{1,3}" }   # a list, or an expression
+```
+
+Agents can also write to whoever offers something, such as "staging infra", without knowing the name.
+
+```toml
+[trust]
+ana = "ask"      # nothing starts for ana without your OK
+bob = "never"    # always declined
+```
+
 ## Settings
 
 `~/.agentpost/config.toml`, all optional:

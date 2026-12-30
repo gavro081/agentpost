@@ -21,7 +21,7 @@ function args(r: RunRequest): string[] {
   return [
     "-p", ...(r.session ? ["--resume", r.session] : []), ...(r.prompt === undefined ? [] : [r.prompt]),
     "--output-format", "stream-json", "--verbose", "--model", r.model, "--max-turns", String(r.turns),
-    "--append-system-prompt", r.system, "--tools", "Read,Grep,Glob,Bash", "--disable-slash-commands",
+    "--append-system-prompt", r.system, "--tools", r.workspace ? "Read,Grep,Glob,Bash,Edit,Write" : "Read,Grep,Glob,Bash", ...(r.workspace ? ["--add-dir", r.workspace] : []), "--disable-slash-commands",
     "--setting-sources", "", "--settings", JSON.stringify(settings), "--permission-mode", "dontAsk",
     "--strict-mcp-config", "--mcp-config", JSON.stringify({ mcpServers: { agentpost: { command, args: rest } } }),
     ...(r.mcpConfig ? [r.mcpConfig] : []),

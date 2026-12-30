@@ -1,7 +1,7 @@
 import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import { z } from "zod";
 import {
-  ActivityBody, AvailabilityBody, FileRequestBody, FileUpdateBody, LoginBody, MoveBody, SendBody, SharedNamesBody, UploadQuery,
+  ActivityBody, AvailabilityBody, FileRequestBody, FileUpdateBody, LoginBody, MoveBody, ProfileBody, SendBody, SharedNamesBody, UploadQuery,
 } from "../shared/api.ts";
 import { RuleError } from "../shared/rules.ts";
 import { Admin, HubError } from "./admin.ts";
@@ -65,6 +65,10 @@ export function buildServer(store: Store, now: () => number = Date.now): Fastify
       return hub.me(req.caller);
     });
     api.get("/projects/:project/members", (req) => hub.members(req.caller, project(req)));
+    api.put("/projects/:project/profile", (req) => {
+      hub.setProfile(req.caller, project(req), ProfileBody.parse(req.body));
+      return { ok: true };
+    });
     api.get("/projects/:project/threads", (req) =>
       hub.threads(req.caller, project(req), (req.query as { all?: string }).all === undefined));
     api.post("/projects/:project/threads", (req) => hub.send(req.caller, project(req), SendBody.parse(req.body)));

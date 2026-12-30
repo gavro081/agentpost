@@ -198,7 +198,7 @@ describe("review findings", () => {
     admin.createProject("private");
     admin.addMember("private", "ben");
     const [ana, ben] = [await person("ana"), await person("ben")];
-    ben.config.projects.private = { folders: ["/private"], files: { share: [], ask: [], never: [] } };
+    ben.config.projects.private = { folders: ["/private"], files: { share: [], ask: [], never: [] }, can_help_with: [], actions: {} };
     await ben.daemon.handle("next_turn", { cwd: "/private", session: "p", prompt: "hidden plan" });
     await ben.daemon.handle("next_turn", { cwd: ben.folder, session: "s", prompt: "visible work" });
     const other = await ask(ben, "ana", "unrelated", { wait: 0 });
