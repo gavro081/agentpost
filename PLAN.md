@@ -1,6 +1,6 @@
 # agentpost: project plan
 
-Status: draft. No code written yet.
+Status: Stage 0 passed on Claude Code. Next is Stage 1.
 
 agentpost lets the coding agents of different teammates talk to each other directly, and shows who is working on what. People stay in charge of decisions and permissions, but stop being the copy-paste layer.
 
@@ -289,7 +289,7 @@ An adapter has up to four jobs: start and resume a responder with a limited set 
 
 **Rule:** an agent may only be used as a responder once its guard is proven to work. Any agent that supports MCP can still *send*, and someone using an unsupported agent can have Claude Code, for example, as their responder.
 
-This section comes from documentation and is **not yet tested**.
+The Claude Code part was tested in Stage 0. Codex and OpenCode still come from documentation and are **not yet tested**.
 
 ## 6. Stages
 
@@ -304,6 +304,16 @@ Throwaway tests on one laptop, Claude Code only.
 - The sender gets the answer inside `send`, and in its next turn when it is slower.
 
 **Done when** one session asks and a responder answers, with one approval on the way.
+
+**What we learned** (Claude Code 2.1.358, Haiku 5.5 and Sonnet 5.6, tiny test repo; probes in `spikes/stage0`)
+- Pause, approve and resume works as designed. The same call id is checked again, the command runs once, and resuming before a decision just pauses again.
+- **`dontAsk` alone is not a safe fallback.** With the guard missing, or crashing under default hook settings, unlisted commands were refused but `.env` could still be read. The guard hook must set `onFailure: "block"`, which covered both a crash and a timeout. A guard that is not loaded at all is only caught by the client's test call, so that test must try to *read* a file, not just run a command.
+- A repo-wide search returned `.env` contents. The guard now adds exclusions to every search.
+- Agents often look at code through the shell (`ls`, `grep`, `git ls-files; ls`), which asked the owner for nothing. The guard allows single read-only git commands and refuses the rest with a hint to use the file tools.
+- Unanswered approvals must expire, or the thread hangs.
+- Only the tools and MCP server we passed were loaded. Runs used the normal subscription login and reported the five-hour and seven-day plan limits, so the client can read them from the output.
+- One small question took 3 to 5 turns, about 5 to 7 seconds and 26 to 37 thousand input tokens, mostly cached. The estimated cost was about $0.002 on Haiku and $0.02 on Sonnet.
+- Proposed defaults: Haiku and 15 turns per run. Both models answered correctly, but the repo was tiny, so check this again on a real one in Stage 1.
 
 ### Stage 1: ask and answer
 Hub with separate projects, managed by commands on the server; client; `question` and `note`; the limits from 4.2 and the two caps; Claude Code responder with guard and approvals; breadcrumb; secret check on messages; `status`, `thread`, `approve`, `close` and `hold`. Other agents can send.
