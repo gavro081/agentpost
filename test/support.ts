@@ -20,6 +20,7 @@ export type Script = (r: RunRequest, d: Daemon) => Promise<Partial<RunResult> | 
 
 export interface Person {
   daemon: Daemon;
+  hub: HubClient;
   state: State;
   folder: string;
   runs: RunRequest[];
@@ -60,8 +61,9 @@ export async function person(name: string, project = "shop", device = "laptop"):
     ask: async (r) => ({ text: p.judge!(r.prompt), usage }),
     runWithBrokenGuard: async () => ({ outcome: "done", detail: "refused", usage }),
   };
+  p.hub = new HubClient(url, token);
   p.daemon = new Daemon({
-    hub: new HubClient(url, token), account: name, state: p.state, adapter, config: () => p.config,
+    hub: p.hub, account: name, state: p.state, adapter, config: () => p.config,
     notify: (title, body) => p.notices.push(`${title}: ${body}`), log: () => {},
   });
   void p.daemon.run();

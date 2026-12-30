@@ -2,16 +2,15 @@
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import createMatcher from "ignore";
 import { inside } from "./config.ts";
 import { findSecret, looksSecretPath } from "./secrets.ts";
 
 export const MAX_FILE = 25 * 1024 * 1024;
-const SCAN_BYTES = 2 * 1024 * 1024;
 const MAX_NAMES = 2000;
-const GENERATED = ["node_modules", ".git", "dist", "build", "out", "target", ".venv", "venv", "__pycache__", ".next", ".cache", ".gradle", "vendor", "coverage", ".turbo", ".pytest_cache"];
+export const GENERATED = ["node_modules", ".git", "dist", "build", "out", "target", ".venv", "venv", "__pycache__", ".next", ".cache", ".gradle", "vendor", "coverage", ".turbo", ".pytest_cache"];
 
 export interface FileRules {
   folders: readonly string[];
@@ -29,7 +28,11 @@ const slashes = (p: string) => p.split(sep).join("/");
 /** Finds what a teammate means by `path`: relative to one of the folders, or absolute. */
 export function locate(path: string, rules: FileRules): string {
   const expanded = path.replace(/^~(?=$|\/)/, homedir());
-  const candidates = rules.folders.map((f) => resolve(f, expanded));
+  const candidates = [
+    ...rules.folders.map((f) => resolve(f, expanded)),
+    // A name that several folders have is published with the folder in front.
+    ...rules.folders.filter((f) => expanded.startsWith(`${basename(f)}/`)).map((f) => resolve(dirname(f), expanded)),
+  ];
   return candidates.find((c) => existsSync(c)) ?? candidates[0] ?? resolve(expanded);
 }
 
@@ -53,7 +56,7 @@ export function judgeFile(path: string, rules: FileRules, ignored: boolean, cont
   const exact = rules.share.some((p) => !/[*?[\]!]/.test(p) && p.replace(/^\//, "") === name);
   if (exact) return { decision: "send", reason: "shared by name" };
   if (relevant.some(looksSecretPath)) return { decision: "ask", reason: "looks like it contains a secret" };
-  const secret = content && findSecret(content.subarray(0, SCAN_BYTES).toString("utf8"));
+  const secret = content && findSecret(content.toString("utf8"));
   if (secret) return { decision: "ask", reason: `seems to contain ${secret}` };
   if (rules.share.length > 0)
     return matchesAny(rules.share, name) ? { decision: "send", reason: "on the share list" } : { decision: "ask", reason: "not on the share list" };
@@ -90,6 +93,20 @@ export async function listFolder(folder: string, rules: FileRules): Promise<(Sha
   return result;
 }
 
+/** The files of all folders. Where two folders have the same name in them, later ones get the folder in front. */
+export async function listShared(rules: FileRules) {
+  const seen = new Set<string>();
+  const result = [];
+  for (const folder of rules.folders)
+    for (const f of await listFolder(folder, rules)) {
+      const path = seen.has(f.path) ? `${basename(folder)}/${f.path}` : f.path;
+      if (seen.has(path)) continue;
+      seen.add(path);
+      result.push({ ...f, path });
+    }
+  return result;
+}
+
 export async function isIgnored(path: string, folder: string): Promise<boolean> {
   return run("git", ["check-ignore", "-q", "--", path], { cwd: folder, timeout: 10_000 }).then(() => true, () => false);
 }
@@ -104,7 +121,12 @@ export async function readForSending(path: string, rules: FileRules): Promise<{ 
   if (!info.isFile()) throw new Error("That is not a file. Ask for the files in it one by one.");
   if (info.size > MAX_FILE) throw new Error(`The file is larger than ${MAX_FILE / 1024 / 1024} MB.`);
   const real = realpathSync(path);
-  const data = readFileSync(real);
+  let data: Buffer;
+  try {
+    data = readFileSync(real);
+  } catch {
+    throw new Error("The file cannot be read.");
+  }
   const folder = rules.folders.find((f) => existsSync(f) && inside(realpathSync(f), real));
   return { verdict: judgeFile(path, rules, folder !== undefined && (await isIgnored(real, folder)), data), data, real };
 }

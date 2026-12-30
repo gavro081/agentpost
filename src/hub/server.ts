@@ -91,6 +91,8 @@ export function buildServer(store: Store, now: () => number = Date.now): Fastify
       return { ok: true };
     });
 
+    api.get("/projects/:project/who", (req) =>
+      ({ name: hub.whoIs(req.caller, project(req), z.object({ to: z.string().min(1).max(200) }).parse(req.query).to) }));
     api.put("/projects/:project/work", { bodyLimit: 2 * 1024 * 1024 }, (req) => {
       hub.board.report(req.caller, project(req), ReportBody.parse(req.body));
       return { ok: true };

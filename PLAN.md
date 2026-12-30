@@ -333,6 +333,14 @@ Hub with separate projects, managed by commands on the server; client; `question
 
 **Done when** a config file can be fetched and sent with nobody interrupted, a file with a key in it waits for an OK, and a repeated infra request needs no approval at all.
 
+**What we learned**
+- A decision or a command and the message about it can come apart when the connection fails in between. Named actions are now written down before they start, so they run once, and decisions are carried out again until the hub has them.
+- "Nothing to commit" does not mean that a worktree can be deleted: ignored files and files in inner repos are not in the commit. It now stays in that case, and the owner is told where.
+- An OK must be for one person and for exactly the contents that were shown, not for a capability or a path.
+- People have several devices. Offers are kept per device, attachments stay until every device has them, and only one device asks for an OK.
+- When someone leaves a project, their open threads and file requests end too. Checking only the caller was not enough.
+- The web page needs no account of its own: `agentpost web` opens it with a link that works once.
+
 ### Stage 3: work board, automatic part
 Branches and changed paths from git, overlap warnings, and `list_work`. It is cheap and covers much of P1.
 

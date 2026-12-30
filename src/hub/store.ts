@@ -95,8 +95,18 @@ CREATE TABLE overlaps (
 ALTER TABLE threads ADD COLUMN work INTEGER REFERENCES work;
 `;
 
+/** What several devices of one person did, kept apart. */
+const DEVICES = `
+DROP TABLE profiles;
+CREATE TABLE profiles (
+  project INTEGER NOT NULL REFERENCES projects, account INTEGER NOT NULL REFERENCES accounts, device INTEGER NOT NULL, profile TEXT NOT NULL,
+  PRIMARY KEY (project, device)
+);
+CREATE TABLE collected (transfer TEXT NOT NULL REFERENCES transfers, device INTEGER NOT NULL, PRIMARY KEY (transfer, device));
+`;
+
 /** Each entry moves the database one version forward. Never edit an entry that has been released. */
-const MIGRATIONS = [SCHEMA, FILES, PROFILES, ANSWERS, WEB, BOARD];
+const MIGRATIONS = [SCHEMA, FILES, PROFILES, ANSWERS, WEB, BOARD, DEVICES];
 
 export type Row = Record<string, any>;
 

@@ -91,7 +91,7 @@ describe("fetching files", () => {
     expect(await turn(ana)).toBe("");
   });
   it("a file name cannot choose where it is saved", () => {
-    const at = (path: string) => receivedPath({ project: "../p", owner: "..", path });
+    const at = (path: string) => receivedPath({ id: "t", project: "../p", owner: "..", path, thread: null });
     for (const p of ["../../etc/passwd", "/etc/passwd", "a/../../../b", "..\\..\\x", "~/x"]) {
       expect(at(p), p).toMatch(/\/received\//);
       expect(at(p).split("/")).not.toContain("..");

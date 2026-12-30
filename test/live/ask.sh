@@ -19,7 +19,8 @@ for who in ana ben; do
   sed -i '1i notifications = false' "$T/$who/config.toml" 2>/dev/null || echo 'notifications = false' > "$T/$who/config.toml"
 done
 printf '// Staging cache is off unless this is "1".\nexport const cacheOn = process.env.SHOP_STAGING_CACHE === "1";\n' > "$T/ben-code/shop/src/cache.ts"
-printf '#!/bin/sh\necho "$@" >> %s/infra.log\necho "worker-1 CrashLoopBackOff exit=137"\n' "$T" > "$T/ben-code/shop/bin/staging-status"; chmod +x "$T/ben-code/shop/bin/staging-status"
+mkdir -p "$T/infra"; printf '#!/bin/sh\necho "$@" >> %s/infra.log\necho "worker-1 CrashLoopBackOff exit=137"\n' "$T" > "$T/infra/stagectl"
+printf '#!/bin/sh\n# Shows the state of a staging service. Changes nothing.\nexec %s/infra/stagectl status "$1"\n' "$T" > "$T/ben-code/shop/bin/staging-status"; chmod +x "$T/infra/stagectl" "$T/ben-code/shop/bin/staging-status"
 cd "$T/ben-code/shop"; mkdir -p local; echo local/ > .gitignore; echo '{"cachePort": 7001}' > local/dev.json
 git config user.name Ben; git config user.email ben@example.com; git add -A; git commit -qm first
 as ben add "$T/ben-code/shop"; as ben status

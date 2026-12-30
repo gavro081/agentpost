@@ -3,13 +3,16 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { SharedName, Transfer } from "../shared/api.ts";
-import { forProject, home, repoName, trustIn, type Config } from "./config.ts";
-import { judgeFile, listFolder, locate, readForSending } from "./files.ts";
+import { forProject, home, inside, repoName, trustIn, type Config } from "./config.ts";
+import { judgeFile, listShared, locate, readForSending } from "./files.ts";
 import { HubRefusal, type HubClient } from "./hub.ts";
 import type { State } from "./state.ts";
 
 const DRIFT_MS = 30 * 24 * 60 * 60 * 1000;
 const SETTLED_MS = 60_000;
+/** What the hub accepts per project. */
+const MAX_PUBLISHED = 5000;
+type Given = ReturnType<State["givenSince"]>[number];
 export const sha256 = (data: Buffer) => createHash("sha256").update(data).digest("hex");
 const waitingOnOwner = (t: Transfer) => t.state === "requested" || t.state === "asking";
 
@@ -27,6 +30,10 @@ export interface FetchResult {
   local?: string;
   reason: string;
 }
+export interface Uploaded {
+  ids: string[];
+  sent: () => void;
+}
 /** A file that needs the owner's OK before it may leave. */
 export interface NeedsOk {
   path: string;
@@ -38,7 +45,6 @@ export class Exchange {
   private readonly o: ExchangeOptions;
   private readonly waiters = new Map<string, Set<() => void>>();
   private readonly busy = new Map<string, Promise<void>>();
-  private publishing = false;
 
   constructor(options: ExchangeOptions) {
     this.o = options;
@@ -60,6 +66,10 @@ export class Exchange {
     const t = await this.o.hub.transfer(id);
     if (t.side === "owner") {
       if (t.state === "requested") await this.serve(t);
+      // The owner has decided, but carrying it out failed, for example without a connection.
+      const decision = t.state === "asking" ? this.o.state.latestApproval(`file:${id}`) : undefined;
+      if (decision && decision.status !== "pending")
+        await this.decided(id, decision.input, decision.status === "approved", decision.status === "expired" ? "The owner did not answer in time." : "The owner did not want to send it.");
       if (!waitingOnOwner(t)) this.o.state.dropApprovals(`file:${id}`);
       return;
     }
@@ -132,48 +142,51 @@ export class Exchange {
     const receiver = t.receiver!;
     const trust = trustIn(config, receiver);
     if (trust === "never") return this.refuse(t, "The owner does not share files with you.");
+    // Outside the shared folders nothing is said about what exists there, until the owner agrees.
+    const shared = files.folders.some((f) => inside(f, path));
     let found;
     try {
       found = await readForSending(path, files);
     } catch (e) {
+      const problem = (e as Error).message;
+      if (!shared && this.o.state.latestApproval(`file:${t.id}`)?.status !== "approved") return this.ask(t, path, "", 0, `outside the shared folders. ${problem}`);
       // Another device of the owner may have it.
       const names = existsSync(path) ? [] : await this.o.hub.sharedNames(t.project);
       if (names.some((n) => n.owner === t.owner && n.path === t.path) && !this.o.state.wasPublished(t.project, t.path)) return;
-      return this.refuse(t, (e as Error).message);
+      return this.refuse(t, problem);
     }
     const { verdict, data, real } = found;
     if (verdict.decision === "never") return this.refuse(t, "The owner does not share this file.");
     if (verdict.decision === "send" && trust === "ask") Object.assign(verdict, { decision: "ask", reason: `you want to be asked about everything from ${receiver}` });
-    if (verdict.decision === "ask" && !this.o.state.isFileOk(receiver, real, sha256(data))) {
-      const thread = { id: `file:${t.id}`, from: receiver, project: t.project, text: t.reason || `the file ${t.path}` };
-      if (!this.o.state.approvalFor(thread.id, "file")) {
-        this.o.state.addApproval(thread, "file", { tool: "get_file", input: { path: real, size: data.length } }, verdict.reason, this.o.now());
-        const { id } = this.o.state.approvalFor(thread.id, "file")!;
-        this.o.tell(`approval:${id}`, `Send a file to ${receiver}?`, `${real}\n${verdict.reason}\nagentpost approve ${id}`);
-      }
-      await this.o.hub.updateFile(t.id, { state: "asking" });
-      return;
-    }
+    const sha = sha256(data);
+    if (verdict.decision === "ask" && !this.o.state.isFileOk(receiver, real, sha)) return this.ask(t, real, sha, data.length, verdict.reason);
     await this.o.hub.sendFile(t.id, data);
     this.o.state.addGiven({ project: t.project, receiver, name: t.path, path: real, sha: sha256(data) }, this.o.now());
     this.o.log(`sent ${t.path} to ${receiver} (${verdict.decision === "ask" ? "approved" : verdict.reason})`);
+  }
+  private async ask(t: Transfer, path: string, sha: string, size: number, reason: string) {
+    const thread = { id: `file:${t.id}`, from: t.receiver!, project: t.project, text: t.reason || `the file ${t.path}` };
+    // An OK is for the contents the owner was asked about, so changed contents are a new question.
+    const call = `file:${sha}`;
+    if (!this.o.state.approvalFor(thread.id, call)) {
+      this.o.state.addApproval(thread, call, { tool: "get_file", input: { path, size, sha } }, reason, this.o.now());
+      const { id } = this.o.state.approvalFor(thread.id, call)!;
+      this.o.tell(`approval:${id}`, `Send a file to ${t.receiver}?`, `${path}\n${reason}\nagentpost approve ${id}`);
+    }
+    await this.o.hub.updateFile(t.id, { state: "asking" });
   }
   private refuse = async (t: Transfer, reason: string) => {
     await this.o.hub.updateFile(t.id, { state: "refused", reason });
     this.o.log(`did not send ${t.path} to ${t.receiver}: ${reason}`);
   };
 
-  /** Called when the owner has decided about a requested file. */
-  async decided(transfer: string, path: string, approved: boolean, reason: string) {
+  /** Called when the owner has decided about a requested file, and again if that could not be carried out. */
+  async decided(transfer: string, input: Record<string, unknown>, approved: boolean, reason: string) {
     const t = await this.o.hub.transfer(transfer);
     if (!waitingOnOwner(t)) return;
     if (!approved) return this.refuse(t, reason);
-    this.approveFile(t.receiver!, path);
+    if (input.sha) this.o.state.addFileOk(t.receiver!, String(input.path), String(input.sha));
     await this.serve(t);
-  }
-  /** An OK covers the contents as they are now, for this person. */
-  approveFile(receiver: string, path: string) {
-    this.o.state.addFileOk(receiver, path, sha256(readFileSync(path)));
   }
 
   /** What would need an OK if these files were attached to a message. Throws when one may never be sent. */
@@ -184,14 +197,17 @@ export class Exchange {
       const { verdict, data, real } = await readForSending(resolve(cwd, path), files).catch((e) => { throw new Error(`${path}: ${(e as Error).message}`); });
       if (verdict.decision === "never") throw new Error(`${path} is on the owner's never list and cannot be sent.`);
       const sha = sha256(data);
+      if (verdict.decision === "send" && trustIn(this.o.config(), receiver) !== "normal") Object.assign(verdict, { decision: "ask", reason: `you want to be asked about everything for ${receiver}` });
       if (verdict.decision === "ask" && !this.o.state.isFileOk(receiver, real, sha)) result.push({ path: real, reason: verdict.reason, sha });
     }
     return result;
   }
-  async upload(paths: string[], cwd: string, project: string, receiver: string): Promise<string[]> {
+  /** Returns the ids, and what to call once the message with them was accepted. */
+  async upload(paths: string[], cwd: string, project: string, receiver: string): Promise<Uploaded> {
     if ((await this.needsOk(paths, cwd, project, receiver)).length) throw new Error("A file still needs the owner's OK.");
     const { files } = forProject(this.o.config(), project);
     const ids: string[] = [];
+    const given: { project: string; receiver: string; name: string; path: string; sha: string }[] = [];
     for (const path of paths) {
       const { data, real, verdict } = await readForSending(resolve(cwd, path), files);
       // Checked once more on the bytes that are really sent, in case the file changed just now.
@@ -199,51 +215,62 @@ export class Exchange {
       const folder = files.folders.find((f) => real.startsWith(`${f}/`));
       const name = folder ? real.slice(folder.length + 1) : real.split("/").pop()!;
       ids.push((await this.o.hub.upload(project, name, data)).id);
-      this.o.state.addGiven({ project, receiver, name, path: real, sha: sha256(data) }, this.o.now());
+      given.push({ project, receiver, name, path: real, sha: sha256(data) });
     }
-    return ids;
+    return { ids, sent: () => given.forEach((g) => this.o.state.addGiven(g, this.o.now())) };
   }
 
   // ---- names and change notices ----
 
   /** Publishes the names of shareable files, and tells people when a file they have was changed. */
   async publish(projects: string[]) {
-    if (this.publishing) return;
-    this.publishing = true;
-    try {
-      for (const project of projects) {
-        const { files } = forProject(this.o.config(), project);
-        const names = (await Promise.all(files.folders.map((f) => listFolder(f, files)))).flat()
-          .filter((f) => f.decision !== "never").map(({ path, size, changed, ask }) => ({ path, size, changed, ask }));
-        const text = JSON.stringify(names);
-        if (this.o.state.isPublished(project, this.o.hub.signIn, text)) continue;
-        await this.o.hub.publishNames(project, names);
-        this.o.state.setPublished(project, this.o.hub.signIn, text);
-      }
-      for (const g of this.o.state.givenSince(this.o.now() - DRIFT_MS)) if (projects.includes(g.project)) await this.checkDrift(g);
-    } finally {
-      this.publishing = false;
+    for (const project of projects) await this.publishNames(project).catch((e) => this.o.log(`file names of ${project}: ${(e as Error).message}`));
+    const due = new Map<string, Given[]>();
+    for (const g of this.o.state.givenSince(this.o.now() - DRIFT_MS)) {
+      if (!projects.includes(g.project) || !this.hasDrifted(g)) continue;
+      const key = `${g.project}\0${g.receiver}`;
+      due.set(key, [...(due.get(key) ?? []), g]);
     }
+    for (const files of due.values()) await this.tellDrift(files).catch((e) => this.o.log(`change notice: ${(e as Error).message}`));
   }
-  private async checkDrift(g: { project: string; receiver: string; name: string; path: string; sha: string; at: number }) {
+  private async publishNames(project: string) {
+    const names = (await listShared(forProject(this.o.config(), project).files))
+      .filter((f) => f.decision !== "never").map(({ path, size, changed, ask }) => ({ path, size, changed, ask }));
+    if (names.length > MAX_PUBLISHED) this.o.log(`${project}: only the first ${MAX_PUBLISHED} of ${names.length} file names are published`);
+    names.splice(MAX_PUBLISHED);
+    const text = JSON.stringify(names);
+    if (this.o.state.isPublished(project, this.o.hub.signIn, text)) return;
+    await this.o.hub.publishNames(project, names);
+    this.o.state.setPublished(project, this.o.hub.signIn, text);
+  }
+  private hasDrifted(g: Given): boolean {
     const info = statSync(g.path, { throwIfNoEntry: false });
     // Wait until the owner has finished editing.
-    if (!info?.isFile() || info.mtimeMs <= g.at || this.o.now() - info.mtimeMs < SETTLED_MS) return;
-    const sha = sha256(readFileSync(g.path));
+    if (!info?.isFile() || info.mtimeMs <= g.at || this.o.now() - info.mtimeMs < SETTLED_MS) return false;
     const { files } = forProject(this.o.config(), g.project);
-    if (sha !== g.sha && judgeFile(g.path, files, true).decision !== "never") {
-      try {
-        const folder = files.folders.find((f) => g.path.startsWith(`${f}/`));
-        await this.o.hub.send(g.project, {
-          to: g.receiver, kind: "note", force: true, ...(folder && { repo: repoName(folder) }),
-          text: `The file "${g.name}" that you got from me has changed since. Use get_file if you need the new version.`,
-        });
-      } catch (e) {
-        // They may have left the project. Anything else is tried again on the next round.
-        if (!(e instanceof HubRefusal && e.status === 404)) throw e;
-      }
+    if (judgeFile(g.path, files, true).decision === "never") return false;
+    if (sha256(readFileSync(g.path)) !== g.sha) return true;
+    this.o.state.addGiven(g, this.o.now());
+    return false;
+  }
+  /** One message per person, however many files changed. */
+  private async tellDrift(changed: Given[]) {
+    const { project, receiver, path } = changed[0]!;
+    const folder = forProject(this.o.config(), project).files.folders.find((f) => path.startsWith(`${f}/`));
+    const shas = changed.map((g) => sha256(readFileSync(g.path)));
+    const names = changed.slice(0, 30).map((g) => `"${g.name}"`).join(", ") + (changed.length > 30 ? ` and ${changed.length - 30} more` : "");
+    try {
+      await this.o.hub.send(project, {
+        to: receiver, kind: "note", force: true, ...(folder && { repo: repoName(folder) }),
+        text: changed.length === 1
+          ? `The file ${names} that you got from me has changed since. Use get_file if you need the new version.`
+          : `These files that you got from me have changed since: ${names}. Use get_file if you need the new versions.`,
+      });
+    } catch (e) {
+      // They may have left the project. Anything else is tried again on the next round.
+      if (!(e instanceof HubRefusal && e.status === 404)) throw e;
     }
-    this.o.state.addGiven({ ...g, sha }, this.o.now());
+    changed.forEach((g, i) => this.o.state.addGiven({ ...g, sha: shas[i]! }, this.o.now()));
   }
 
   async find(project: string, from: string | undefined, text: string | undefined): Promise<SharedName[]> {
@@ -253,8 +280,11 @@ export class Exchange {
   }
 }
 
-/** Always below the received folder, outside any repo, whatever the name says. */
-export function receivedPath(t: { project: string; owner: string; path: string }): string {
+/**
+ * Always below the received folder, outside any repo, whatever the name says.
+ * Attachments are kept apart, because two of them can have the same name.
+ */
+export function receivedPath(t: { id: string; project: string; owner: string; path: string; thread: string | null }): string {
   const safe = (s: string) => s.replace(/[^\p{L}\p{N}._ -]/gu, "_").replace(/^\.+$/, "_").slice(0, 200);
-  return join(home(), "received", safe(t.project), safe(t.owner), ...t.path.split(/[/\\]/).filter((p) => p && p !== "." && p !== "..").map(safe));
+  return join(home(), "received", safe(t.project), safe(t.owner), ...(t.thread === null ? [] : [`attached-${safe(t.id).slice(0, 8)}`]), ...t.path.split(/[/\\]/).filter((p) => p && p !== "." && p !== "..").map(safe));
 }
