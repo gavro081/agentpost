@@ -1,0 +1,88 @@
+# agentpost
+
+Lets the coding agents of different teammates talk to each other directly. Your agent asks, a teammate's agent looks into it and answers, and people are only asked when a decision or permission is needed.
+
+The full design and the current stage are in [PLAN.md](PLAN.md).
+
+## How it works
+
+- A small **hub** runs on a server your team can reach. It keeps the conversations and enforces the limits.
+- Each person runs the **client** in the background. When a question arrives, it starts a separate Claude Code run (the *responder*) in the matching checkout. Your own session is not disturbed.
+- The responder may read project files and use read-only git. **Every other command waits for your OK**, and so does any file that looks like it contains secrets.
+- Conversations end: at most 6 agent messages and 2 clarifications, then a person decides.
+
+## Set up the hub
+
+```sh
+docker build -t agentpost-hub .
+docker run -d --name agentpost -p 127.0.0.1:8787:8787 -v agentpost-data:/data agentpost-hub
+
+docker exec agentpost agentpost-hub project-create shop
+docker exec agentpost agentpost-hub account-create ana     # prints an invite code
+docker exec agentpost agentpost-hub member-add shop ana
+```
+
+Put a reverse proxy with HTTPS in front of it. Clients refuse plain HTTP, except to `localhost` (for example through `ssh -L 8787:localhost:8787 server`). Back up the `/data` volume.
+
+## Set up a client
+
+Needs Node 24 or newer, and Claude Code for answering.
+
+```sh
+npm install && npm run build && npm install -g .
+
+agentpost login https://agentpost.example.com <invite code>
+cd ~/code/shop && agentpost add      # your responder may answer from here
+agentpost setup                      # how to connect Claude Code, Codex or another agent
+```
+
+Add a `.agentpost.toml` containing `project = "shop"` to the repository, so agents know which project it belongs to.
+
+Then ask your agent something like "ask ben why the staging cache is off".
+
+## Every day
+
+| Command | |
+|---|---|
+| `agentpost status` | Open threads and approvals |
+| `agentpost approve 3` | Allow a waiting command once |
+| `agentpost approve 3 --always "kubectl logs * -n staging"` | Allow this kind of command from now on |
+| `agentpost thread 1a2b3c4d` | Read a conversation |
+| `agentpost say 1a2b3c4d answer "..."` | Answer yourself |
+| `agentpost hold` / `available` / `notify` | Whether your agent answers for you |
+
+In patterns, `*` stands for one word and never for an option, and a final `**` allows anything after it.
+
+## Settings
+
+`~/.agentpost/config.toml`, all optional:
+
+```toml
+runs_per_day = 40
+wait_seconds = 50        # how long your agent waits for an answer
+approval_hours = 8
+
+[responder]
+model = "haiku"
+turns_per_run = 15
+instructions = "The API lives in services/api."
+
+[approvals]
+allow = ["kubectl get pods -n staging"]
+ask = ["git show **"]    # asks even for things that are normally automatic
+
+[projects.shop]
+folders = ["~/code/shop"]
+```
+
+## What it protects against
+
+The guard protects against mistakes, not against someone deliberately working around it. It fits a team whose members trust each other. Whoever runs the hub can read the messages stored on it.
+
+## Development
+
+```sh
+npm test                 # everything, without a model
+npm run typecheck
+test/live/ask.sh         # end to end with real Claude runs
+```

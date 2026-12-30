@@ -1,0 +1,181 @@
+#!/usr/bin/env node
+import { hostname } from "node:os";
+import { parseArgs } from "node:util";
+import type { Me, Thread, ThreadSummary } from "../shared/api.ts";
+import { claude } from "./adapters/claude.ts";
+import { addFolder, ensureHome, loadConfig, loadCredentials, paths, projectOf, saveCredentials } from "./config.ts";
+import { Daemon, describeCall, short } from "./daemon.ts";
+import { runHook } from "./hooks.ts";
+import { HubClient, checkAddress, login } from "./hub.ts";
+import { callDaemon, ensureDaemon, serveLocal } from "./local.ts";
+import { serveMcp } from "./mcp.ts";
+import { desktopNotify } from "./notify.ts";
+import { shellCommand } from "./self.ts";
+import { State, type Approval } from "./state.ts";
+
+const HELP = `agentpost <command>
+
+Set up
+  login <hub address> <invite code>   sign in this machine
+  add [folder] [--project <name>]     let your responder answer from this checkout
+  setup                               how to connect your coding agent
+  start | stop                        run or stop the client (it starts by itself when needed)
+
+Day to day
+  status                              open threads and approvals
+  thread <id>                         a whole conversation
+  approve [id] [--always [pattern]]   allow a waiting action, once or for good
+  refuse <id>                         do not allow it
+  rules [--remove <pattern> --project <name>]   what you allowed for good
+  available | hold | notify           let your agent answer, only collect, or only tell you
+  say <id> <move> <text>              step in yourself: answer, decline, reply, drop, ...
+  close <id> | reopen <id>            end or restart a conversation
+
+Settings: ${paths().config}`;
+
+const { positionals, values } = parseArgs({
+  allowPositionals: true,
+  options: {
+    project: { type: "string" }, always: { type: "boolean", default: false }, remove: { type: "string" },
+    help: { type: "boolean", short: "h", default: false },
+  },
+});
+const [command, a, ...rest] = positionals;
+const required = (value: string | undefined, usage: string): string => {
+  if (value === undefined) throw new Error(`Usage: agentpost ${usage}`);
+  return value;
+};
+const rpc = async <T>(method: string, params: object = {}): Promise<T> => {
+  await ensureDaemon();
+  return callDaemon<T>(method, params);
+};
+/** Text from others must not be able to control the terminal. */
+const clean = (s: string) => s.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "?");
+const line = (t: ThreadSummary) => `  ${short(t.id)}  ${t.project}  ${t.from} → ${t.to}  [${t.status}]  ${clean(t.text).replace(/\s+/g, " ").slice(0, 80)}`;
+const showApproval = (x: Approval) =>
+  `  ${x.id}  for ${x.sender} in ${x.project}, thread ${short(x.thread)}\n     wants to run: ${clean(describeCall(x))}\n     because they asked: ${clean(x.asked).replace(/\s+/g, " ").slice(0, 160)}\n     asks you because: ${x.reason}`;
+
+async function start() {
+  const credentials = loadCredentials();
+  loadConfig(); // report mistakes in the settings right away
+  ensureHome();
+  const state = new State(paths().state);
+  const daemon = new Daemon({
+    hub: new HubClient(credentials.hub, credentials.token), account: credentials.account, state, adapter: claude, notify: desktopNotify,
+  });
+  const server = await serveLocal(daemon.handle);
+  const stop = async () => {
+    server.close();
+    server.closeAllConnections();
+    await daemon.stop();
+    process.exit(0);
+  };
+  process.once("SIGTERM", stop).once("SIGINT", stop);
+  console.log(`agentpost client for ${credentials.account}, hub ${credentials.hub}`);
+  await daemon.run();
+}
+
+async function main() {
+  if (values.help) return console.log(HELP);
+  switch (command) {
+    case "mcp": return serveMcp();
+    case "hook": return runHook(a);
+    case "start": return start();
+    case "stop": {
+      await callDaemon("stop");
+      return console.log("Stopped.");
+    }
+    case "login": {
+      const usage = "login <hub address> <invite code>";
+      const hub = checkAddress(required(a, usage));
+      const { token, account } = await login(hub, required(rest[0], usage), hostname());
+      saveCredentials({ hub, token, account });
+      // A running client still uses the old sign-in.
+      await callDaemon("stop").catch(() => {});
+      return console.log(`Signed in as ${account}.\nNext: run "agentpost add" in a checkout, and "agentpost setup" to connect your agent.`);
+    }
+    case "add": {
+      const folder = a ?? process.cwd();
+      const me = await rpc<{ me: Me }>("status").then((s) => s.me);
+      const project = values.project ?? projectOf(folder, loadConfig()) ?? (me.projects.length === 1 ? me.projects[0]!.name : undefined);
+      if (!project) throw new Error(`Which project? Use --project with one of: ${me.projects.map((p) => p.name).join(", ") || "(you are in none yet)"}`);
+      if (!me.projects.some((p) => p.name.toLowerCase() === project.toLowerCase())) throw new Error(`You are not in a project called "${project}".`);
+      addFolder(project, folder);
+      return console.log(`Your responder can now answer questions about ${project} from ${folder}.`);
+    }
+    case "setup":
+      return console.log(`Claude Code: run this once,
+
+  claude mcp add --scope user agentpost -- ${shellCommand("mcp")}
+
+and add this to "hooks" in ~/.claude/settings.json, so late answers and notes appear in your next turn:
+
+  "UserPromptSubmit": [{ "hooks": [{ "type": "command", "timeout": 5, "command": ${JSON.stringify(shellCommand("hook", "prompt"))} }] }]
+
+Codex: run this once,
+
+  codex mcp add agentpost -- ${shellCommand("mcp")}
+
+Any other agent that supports MCP: add a server that runs
+
+  ${shellCommand("mcp")}`);
+    case "status": {
+      const s = await rpc<{ me: Me; connected: boolean; threads: ThreadSummary[]; approvals: Approval[]; runsToday: number; runsPerDay: number }>("status");
+      const mine = s.threads.filter((t) => t.side);
+      const others = s.threads.filter((t) => !t.side);
+      console.log(`${s.me.account}, ${s.me.availability}${s.connected ? "" : ", not connected"}. Projects: ${s.me.projects.map((p) => p.name).join(", ") || "none"}. Responder runs today: ${s.runsToday} of ${s.runsPerDay}.`);
+      if (s.approvals.length) console.log(`\nWaiting for your OK (agentpost approve <id>):\n${s.approvals.map(showApproval).join("\n")}`);
+      console.log(mine.length ? `\nYour open threads:\n${mine.map(line).join("\n")}` : "\nNo open threads.");
+      if (others.length) console.log(`\nOthers in your projects:\n${others.map(line).join("\n")}`);
+      return;
+    }
+    case "thread": {
+      const t = await rpc<Thread>("read_thread", { id: required(a, "thread <id>") });
+      console.log(`${t.kind} ${short(t.id)} in ${t.project}${t.repo ? `, repo ${t.repo}` : ""}: ${t.from} → ${t.to} [${t.status}]`);
+      for (const m of t.messages) {
+        console.log(`\n${m.author}${m.by === "agent" ? "'s agent" : ""}, ${m.move === "open" ? t.kind : m.move}, ${new Date(m.at).toLocaleString()}\n${clean(m.text)}`);
+        for (const k of ["reasoning", "evidence", "next"] as const) if (m[k]) console.log(`  ${k}: ${clean(m[k])}`);
+      }
+      return;
+    }
+    case "approve":
+    case "refuse": {
+      const { approvals } = await rpc<{ approvals: Approval[] }>("status");
+      if (a === undefined) return console.log(approvals.length ? `Waiting for your OK:\n${approvals.map(showApproval).join("\n")}\n\nagentpost approve <id> [--always], or agentpost refuse <id>` : "Nothing is waiting for your OK.");
+      const always = values.always ? (rest.length ? rest.join(" ") : true) : undefined;
+      const r = await rpc<{ patterns: string[] }>("approve", { id: Number(a), approve: command === "approve", ...(always && { always }) });
+      return console.log(command === "refuse" ? "Refused." : r.patterns.length ? `Approved. From now on allowed without asking: ${r.patterns.join("; ")}` : "Approved once.");
+    }
+    case "rules": {
+      const state = new State(paths().state);
+      if (values.remove !== undefined) {
+        const project = required(values.project, "rules --remove <pattern> --project <name>");
+        return console.log(state.removeAlways(project, values.remove) ? "Removed." : "There is no such rule.");
+      }
+      const rules = state.allAlways();
+      return console.log(rules.length ? rules.map((r) => `${r.project}: ${r.pattern}`).join("\n") : `Nothing allowed for good yet, apart from the lists in ${paths().config}.`);
+    }
+    case "available": case "hold": case "notify": {
+      await rpc("availability", { availability: command });
+      return console.log({ available: "Your agent answers for you.", hold: "Messages are only collected.", notify: "You are told about messages, and nobody answers for you." }[command]);
+    }
+    case "say": {
+      const usage = "say <id> <move> <text>";
+      const [move, ...words] = rest;
+      const t = await rpc<Thread>("respond", { id: required(a, usage), move: required(move, usage), text: required(words.length ? words.join(" ") : undefined, usage), by: "human" });
+      return console.log(`Sent. The thread is now: ${t.status}.`);
+    }
+    case "close": case "reopen": {
+      const t = await rpc<Thread>(command, { id: required(a, `${command} <id>`) });
+      return console.log(`${short(t.id)} is now: ${t.status}.`);
+    }
+    default:
+      console.log(HELP);
+      if (command !== undefined && command !== "help") process.exitCode = 2;
+  }
+}
+
+main().catch((e: Error) => {
+  console.error(e.message);
+  process.exitCode = 1;
+});

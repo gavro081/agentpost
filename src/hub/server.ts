@@ -16,7 +16,7 @@ declare module "fastify" {
 }
 
 export function buildServer(store: Store, now: () => number = Date.now): FastifyInstance {
-  const app = Fastify({ bodyLimit: 256 * 1024 });
+  const app = Fastify({ bodyLimit: 256 * 1024, forceCloseConnections: true });
   const hub = new Hub(store, now);
   const admin = new Admin(store, now);
   const token = (req: FastifyRequest) => /^Bearer (\S+)$/.exec(req.headers.authorization ?? "")?.[1] ?? "";

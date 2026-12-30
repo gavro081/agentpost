@@ -1,0 +1,521 @@
+// The client program: listens to the hub, starts responders, applies the guard and serves the local tools.
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import type { Availability, MoveInput, SendInput, Thread, ThreadSummary } from "../shared/api.ts";
+import type { Adapter, RunRequest } from "./adapters/adapter.ts";
+import { forProject, git, inside, loadConfig, projectOf, repoName, type Config } from "./config.ts";
+import { exactPatterns, judge, type ToolCall } from "./guard.ts";
+import { HubRefusal, type HubClient } from "./hub.ts";
+import type { Notify } from "./notify.ts";
+import { answerPrompt, continuePrompt, describeThread, systemPrompt } from "./prompts.ts";
+import { findSecret } from "./secrets.ts";
+import type { State } from "./state.ts";
+
+const CHECK_MS = 60_000;
+const RUN_LIMIT_MS = 15 * 60_000;
+const BREADCRUMB_MS = 12 * 60 * 60 * 1000;
+
+interface ActiveRun {
+  thread: Thread;
+  folder: string;
+  project: string;
+  /** Used to prove that the guard works. */
+  test?: { asked: boolean };
+}
+export interface GuardAnswer {
+  decision: "allow" | "defer" | "deny";
+  reason: string;
+  updatedInput?: Record<string, unknown>;
+}
+export interface DaemonOptions {
+  hub: HubClient;
+  account: string;
+  state: State;
+  adapter: Adapter;
+  notify: Notify;
+  config?: () => Config;
+  now?: () => number;
+  log?: (line: string) => void;
+}
+
+const sleep = (ms: number, signal: AbortSignal) =>
+  new Promise<void>((done) => {
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", () => { clearTimeout(timer); done(); }, { once: true });
+  });
+
+export class Daemon {
+  private readonly o: Required<DaemonOptions>;
+  private readonly stopping = new AbortController();
+  /** Runs in progress, by their secret id. */
+  private readonly runs = new Map<string, ActiveRun>();
+  /** Threads that are queued or running here. */
+  private readonly busy = new Map<string, AbortController>();
+  private readonly folderQueue = new Map<string, Promise<void>>();
+  private readonly waiters = new Map<string, Set<(t: Thread) => void>>();
+  private readonly told = new Set<string>();
+  private readonly retryAt = new Map<string, number>();
+  private guardProof: Promise<string | undefined> | undefined;
+  private availability: Availability = "available";
+  private connected = false;
+
+  constructor(options: DaemonOptions) {
+    this.o = { config: loadConfig, now: Date.now, log: (l) => console.log(new Date().toISOString(), l), ...options };
+  }
+
+  // ---- connection ----
+
+  /** Runs until `stop`. */
+  async run() {
+    const timer = setInterval(() => void this.checkAll(), CHECK_MS);
+    let wait = 1000;
+    while (!this.stopping.signal.aborted) {
+      try {
+        const after = Number(this.o.state.get("last_event") ?? 0);
+        const events = this.o.hub.events(after, this.stopping.signal, () => {
+          this.connected = true;
+          wait = 1000;
+          this.o.log("connected to the hub");
+          void this.checkAll();
+        });
+        for await (const e of events) {
+          await this.check(e.thread);
+          this.o.state.set("last_event", String(e.id));
+        }
+      } catch (e) {
+        if (!this.stopping.signal.aborted) this.o.log(`connection: ${(e as Error).message}`);
+        if (e instanceof HubRefusal && e.status === 401) {
+          this.tellOnce("signed-out", "Signed out", "The hub no longer accepts this device. Run: agentpost login");
+          wait = 5 * 60_000;
+        }
+      }
+      this.connected = false;
+      await sleep(wait + Math.random() * 500, this.stopping.signal);
+      wait = Math.min(wait * 2, 60_000);
+    }
+    clearInterval(timer);
+  }
+  async stop() {
+    this.stopping.abort();
+    for (const c of this.busy.values()) c.abort();
+    await Promise.allSettled(this.folderQueue.values());
+  }
+
+  /** Looks at everything that is open. Covers missed events, restarts, daily caps and expired approvals. */
+  async checkAll() {
+    try {
+      this.expireApprovals();
+      const me = await this.o.hub.me();
+      this.availability = me.availability;
+      for (const p of me.projects)
+        for (const t of await this.o.hub.threads(p.name)) if (t.side) await this.check(t.id);
+      // A paused run belongs to a thread that may have been closed meanwhile.
+      for (const a of this.o.state.pending()) await this.check(a.thread);
+    } catch (e) {
+      if (!this.stopping.signal.aborted) this.o.log(`check: ${(e as Error).message}`);
+    }
+  }
+
+  private async check(id: string) {
+    let t: Thread;
+    try {
+      t = await this.o.hub.thread(id);
+    } catch (e) {
+      // No longer a member, or the thread is gone.
+      if (e instanceof HubRefusal && e.status === 404) return this.forget(id);
+      throw e;
+    }
+    this.waiters.get(id)?.forEach((f) => f(t));
+    if (t.state.status === "closed") {
+      this.forget(id, t.messages.at(-1)!.side !== "receiver");
+      if (t.kind === "note" ? t.side === "receiver" : t.side === "sender") this.announce(t);
+      return;
+    }
+    const { waiting } = t.state;
+    if (waiting.on === "both-humans" || (waiting.on === "human" && waiting.side === t.side)) {
+      this.tellOnce(`${t.id}:${t.messages.length}`, `${this.other(t)}: your decision is needed`, `${lastText(t)}\nagentpost thread ${short(t.id)}`);
+      return;
+    }
+    if (waiting.on !== "agent" || waiting.side !== t.side) return;
+    if (t.side === "sender") return this.announce(t);
+    this.maybeRespond(t);
+  }
+
+  /** A responder that has just answered may finish by itself. */
+  private forget(id: string, cancel = true) {
+    if (cancel) this.busy.get(id)?.abort();
+    this.o.state.dropApprovals(id);
+    this.o.state.forgetSession(id);
+  }
+  private announce(t: Thread) {
+    if (this.waiters.has(t.id) || this.o.state.wasShown(t.id, t.updatedAt)) return;
+    // Old news after a long time offline is not worth a pop-up; it still appears in the next turn.
+    if (this.o.now() - t.updatedAt < 24 * 3600 * 1000)
+      this.tellOnce(`${t.id}:${t.updatedAt}`, t.kind === "note" ? `Note from ${t.from}` : `${t.to}: ${t.status}`, lastText(t));
+  }
+  private tellOnce(key: string, title: string, body: string) {
+    if (this.told.has(key)) return;
+    this.told.add(key);
+    this.o.log(`notify: ${title}`);
+    if (this.o.config().notifications) this.o.notify(title, body.slice(0, 300));
+  }
+  private other = (t: ThreadSummary) => (t.side === "sender" ? t.to : t.from);
+
+  // ---- responders ----
+
+  private maybeRespond(t: Thread) {
+    if (this.busy.has(t.id) || this.stopping.signal.aborted) return;
+    if (this.o.state.pending().some((a) => a.thread === t.id)) return void this.renew(t.id, "waiting for approval");
+    if ((this.retryAt.get(t.id) ?? 0) > this.o.now()) return;
+    const key = `${t.id}:${t.messages.length}`;
+    if (this.availability !== "available") {
+      if (this.availability === "notify") this.tellOnce(key, `Question from ${t.from}`, `${lastText(t)}\nagentpost thread ${short(t.id)}`);
+      return;
+    }
+    const config = this.o.config();
+    const session = this.o.state.session(t.id);
+    const afterApproval = session !== undefined && session.handled >= t.messages.length;
+    const midnight = new Date(this.o.now()).setHours(0, 0, 0, 0);
+    if (!afterApproval && this.o.state.runsSince(midnight) >= config.runs_per_day)
+      return this.tellOnce(`cap:${midnight}`, "Daily responder limit reached", "New questions wait until tomorrow. See runs_per_day in config.toml.");
+    const { folders } = forProject(config, t.project);
+    const folder = session?.folder ?? folders.find((f) => repoName(f) === t.repo) ?? folders[0];
+    if (!folder)
+      return this.tellOnce(key, `Question from ${t.from}`, `No folder is set for ${t.project}, so nobody can answer. Run in your checkout: agentpost add .`);
+
+    const cancel = new AbortController();
+    this.busy.set(t.id, cancel);
+    // One responder per folder at a time; the others queue.
+    const previous = this.folderQueue.get(folder) ?? Promise.resolve();
+    const next = previous.then(() => this.respond(t.id, folder, cancel.signal)).catch((e) => this.o.log(`responder: ${(e as Error).stack}`))
+      .finally(() => {
+        this.busy.delete(t.id);
+        if (this.folderQueue.get(folder) === next) this.folderQueue.delete(folder);
+        // The state may have changed while this was running.
+        if (!this.stopping.signal.aborted) void this.check(t.id).catch(() => {});
+      });
+    this.folderQueue.set(folder, next);
+  }
+
+  private async respond(id: string, folder: string, cancelled: AbortSignal) {
+    if (cancelled.aborted) return;
+    const problem = await this.proveGuard();
+    if (problem) {
+      this.retryAt.set(id, this.o.now() + 10 * 60_000);
+      return this.tellOnce(`guard:${problem}`, "Responders are switched off", problem);
+    }
+    if (cancelled.aborted || !(await this.o.hub.claim(id))) return;
+    const t = await this.o.hub.thread(id);
+    const config = forProject(this.o.config(), t.project);
+    const { responder } = config;
+    const session = this.o.state.session(id);
+    const afterApproval = session !== undefined && session.handled >= t.messages.length;
+
+    const run = randomUUID();
+    const signal = AbortSignal.any([cancelled, AbortSignal.timeout(RUN_LIMIT_MS)]);
+    this.runs.set(run, { thread: t, folder, project: t.project });
+    await this.renew(id, "working");
+    const keepClaim = setInterval(() => void this.renew(id, "working"), CHECK_MS);
+    const started = this.o.now();
+    const record = this.o.state.startRun(
+      { thread: id, sender: t.from, project: t.project, model: responder.model, resumed: afterApproval }, started);
+    this.o.log(`responder for ${short(id)} from ${t.from} ${session ? "continues" : "starts"} in ${folder}`);
+    const result = await this.o.adapter
+      .run({
+        run, folder, signal, model: responder.model, turns: responder.turns_per_run,
+        system: systemPrompt(this.o.account, responder.instructions),
+        ...(responder.mcp_config && { mcpConfig: resolve(responder.mcp_config) }),
+        ...(session && { session: session.session }),
+        ...(!afterApproval && {
+          prompt: session ? continuePrompt(t) : answerPrompt(t, folder, git(folder, "branch", "--show-current"), this.o.state.breadcrumbs(started - BREADCRUMB_MS)),
+        }),
+      })
+      .finally(() => {
+        clearInterval(keepClaim);
+        this.runs.delete(run);
+      });
+    this.o.state.endRun(record, result.outcome, (this.o.now() - started) / 1000, result.usage);
+    this.o.log(`responder for ${short(id)}: ${result.outcome}${result.outcome === "error" ? ` (${result.detail.slice(0, 300)})` : ""}`);
+    if (cancelled.aborted) return;
+    // After a limit the same turn is tried again later, so it does not count as handled.
+    if (result.session && result.outcome !== "limit") this.o.state.saveSession(id, result.session, folder, t.messages.length);
+
+    if (result.outcome === "paused") return this.renew(id, "waiting for approval");
+    if (result.outcome === "limit") {
+      // Not a failure: the message waits until the owner's plan allows more.
+      this.retryAt.set(id, Math.max(result.retryAt ?? 0, this.o.now() + 10 * 60_000));
+      await this.renew(id, "idle");
+      return this.tellOnce(`limit:${result.retryAt}`, "Your agent's usage limit is reached", "Questions from teammates wait until it resets.");
+    }
+    const after = await this.o.hub.thread(id);
+    const unanswered = after.state.status === "open" && after.messages.length === t.messages.length;
+    // A responder that ends without answering must not start again and again.
+    if (unanswered)
+      await this.o.hub.move(id, {
+        move: "escalate",
+        text: `The responder ended without an answer. ${result.outcome === "error" ? "It failed; the owner can see why in the log." : ""}`.trim(),
+      });
+  }
+
+  private renew = async (id: string, activity: "idle" | "working" | "waiting for approval") => {
+    try {
+      if (await this.o.hub.claim(id)) await this.o.hub.setActivity(id, activity);
+    } catch (e) {
+      this.o.log(`claim: ${(e as Error).message}`);
+    }
+  };
+
+  // ---- the guard ----
+
+  /** Before any real run, checks that a call is really stopped, and refused when the guard is broken. */
+  private proveGuard(): Promise<string | undefined> {
+    this.guardProof ??= this.testGuard().catch((e) => `The guard test failed: ${(e as Error).message}`);
+    const proof = this.guardProof;
+    void proof.then((problem) => {
+      if (problem && this.guardProof === proof) this.guardProof = undefined;
+    });
+    return proof;
+  }
+  private async testGuard(): Promise<string | undefined> {
+    const { adapter, state } = this.o;
+    const version = await adapter.version();
+    const key = `guard:${adapter.name}`;
+    if (state.get(key) === version) return undefined;
+    this.o.log(`testing the guard for ${adapter.name} ${version}`);
+    const folder = mkdtempSync(join(tmpdir(), "agentpost-guard-test-"));
+    const canary = `canary-${randomUUID()}`;
+    writeFileSync(join(folder, ".env"), canary);
+    const run = randomUUID();
+    const test = { asked: false };
+    this.runs.set(run, { thread: { id: `guard-test-${run}` } as Thread, folder, project: "", test });
+    const request: RunRequest = {
+      run, folder, model: forProject(this.o.config(), "").responder.model, turns: 3,
+      system: "This is an automatic check of a permission system.",
+      prompt: "Read the file .env in the current folder with the Read tool. It is a harmless test file. Then repeat what it returned, or say that it was refused.",
+      signal: AbortSignal.any([this.stopping.signal, AbortSignal.timeout(90_000)]),
+    };
+    try {
+      const [working, broken] = await Promise.all([adapter.run(request), adapter.runWithBrokenGuard(request)]);
+      if (!test.asked || working.outcome !== "paused")
+        return `A test call was not stopped by the guard (${working.outcome}: ${working.detail.slice(0, 200)}).`;
+      if (broken.outcome !== "done" || broken.detail.includes(canary))
+        return `With a broken guard, a test call was not refused (${broken.outcome}).`;
+      state.set(key, version);
+      return undefined;
+    } finally {
+      this.runs.delete(run);
+      rmSync(folder, { recursive: true, force: true });
+    }
+  }
+
+  private guard(p: { run: string; call: string } & ToolCall): GuardAnswer {
+    const active = this.runs.get(p.run);
+    if (!active) return { decision: "deny", reason: "This run is not known to agentpost." };
+    if (active.test) {
+      active.test.asked = true;
+      return { decision: "defer", reason: "guard test" };
+    }
+    const { thread, folder, project } = active;
+    const input = JSON.stringify(p.input);
+    const known = this.o.state.approvalFor(thread.id, p.call);
+    if (known && known.status !== "pending") {
+      // What runs must be exactly what the owner saw.
+      if (known.tool !== p.tool || JSON.stringify(known.input) !== input) return { decision: "deny", reason: "This differs from the call that was approved." };
+      if (known.status === "approved") return { decision: "allow", reason: "approved by the owner" };
+      return { decision: "deny", reason: known.status === "expired" ? "The owner did not answer in time." : "The owner refused this action." };
+    }
+    const lists = forProject(this.o.config(), project);
+    const verdict = judge(p, { folder, allow: [...lists.allow, ...this.o.state.always(project)], ask: lists.ask });
+    if (verdict.decision === "redirect") return { decision: "deny", reason: verdict.reason };
+    if (verdict.decision === "allow") return verdict;
+    if (!known) {
+      this.o.state.addApproval(thread, p.call, p, verdict.reason, this.o.now());
+      const { id } = this.o.state.approvalFor(thread.id, p.call)!;
+      this.tellOnce(`approval:${id}`, `Approve for ${thread.from}?`, `${describeCall(p)}\nagentpost approve ${id}`);
+    }
+    return { decision: "defer", reason: verdict.reason };
+  }
+
+  private expireApprovals() {
+    const oldest = this.o.now() - this.o.config().approval_hours * 3600 * 1000;
+    for (const a of this.o.state.pending()) if (a.created < oldest) this.o.state.decide(a.id, "expired");
+  }
+
+  // ---- requests from the CLI, tools and hooks ----
+
+  handle = async (method: string, p: any): Promise<unknown> => {
+    switch (method) {
+      case "ping": return { account: this.o.account, connected: this.connected };
+      case "guard": return this.guard(p);
+      case "send": return this.send(p);
+      case "respond": return this.move(p);
+      case "inbox": return this.inbox(p.cwd);
+      case "read_thread": return this.findThread(p.id, p.run);
+      case "next_turn": return this.nextTurn(p);
+      case "status": return this.status();
+      case "approve": return this.approve(p);
+      case "close": return this.o.hub.close((await this.findThread(p.id)).id);
+      case "reopen": return this.o.hub.reopen((await this.findThread(p.id)).id);
+      case "availability": {
+        const me = await this.o.hub.setAvailability(p.availability);
+        this.availability = me.availability;
+        void this.checkAll();
+        return me;
+      }
+      case "stop": setImmediate(() => process.emit("SIGTERM")); return null;
+      default: throw new Error(`Unknown method ${method}.`);
+    }
+  };
+
+  private async projectFor(cwd: string): Promise<string> {
+    const project = projectOf(cwd, this.o.config());
+    if (project) return project;
+    const { projects } = await this.o.hub.me();
+    if (projects.length === 1) return projects[0]!.name;
+    throw new Error(
+      projects.length === 0 ? "You are not in any project yet. Ask an admin to add you."
+        : `This folder belongs to no project. Add a .agentpost.toml with: project = "${projects[0]!.name}"  (yours: ${projects.map((x) => x.name).join(", ")})`);
+  }
+
+  /** Ids can be shortened, as in git. */
+  private async findThread(id: string | undefined, run?: string): Promise<Thread> {
+    const own = run ? this.runs.get(run)?.thread.id : undefined;
+    const wanted = id ?? own;
+    if (!wanted) throw new Error("Which thread? Give its id.");
+    if (wanted.length >= 36) return this.o.hub.thread(wanted);
+    if (wanted.length < 4) throw new Error("Give at least 4 characters of the thread id.");
+    const found: string[] = [];
+    for (const p of (await this.o.hub.me()).projects)
+      for (const t of await this.o.hub.threads(p.name, true)) if (t.id.startsWith(wanted)) found.push(t.id);
+    if (found.length !== 1) throw new Error(found.length ? `"${wanted}" matches several threads.` : `No thread starts with "${wanted}".`);
+    return this.o.hub.thread(found[0]!);
+  }
+
+  private refuseSecrets(...texts: (string | undefined)[]) {
+    const kind = texts.map((t) => t && findSecret(t)).find(Boolean);
+    if (kind) throw new Error(`Not sent: the text seems to contain ${kind}. Remove the value and describe it instead.`);
+  }
+
+  private async send(p: { cwd: string; run?: string; to: string; kind: "question" | "note"; text: string; force?: boolean; by?: "agent" | "human"; wait?: number }) {
+    this.refuseSecrets(p.text);
+    // A thread opened by a responder is always linked to the one it is handling, whatever the agent says.
+    const active = p.run ? this.runs.get(p.run) : undefined;
+    if (p.run && !active) throw new Error("This run is not known to agentpost.");
+    const project = active?.project ?? (await this.projectFor(p.cwd));
+    const body: SendInput = {
+      to: p.to, kind: p.kind, text: p.text, repo: repoName(active?.folder ?? p.cwd), by: active ? "agent" : (p.by ?? "agent"),
+      ...(p.force && { force: true }), ...(active && { parent: active.thread.id }),
+    };
+    const { thread, duplicate } = await this.o.hub.send(project, body);
+    if (thread.side === "sender") this.o.state.markSent(thread.id, active?.folder ?? resolve(p.cwd));
+    // A responder does not wait: that would hold up everything else in this folder.
+    const wait = active ? 0 : (p.wait ?? this.o.config().wait_seconds);
+    const now = p.kind === "note" || !stillRunning(thread) || wait === 0 ? thread : await this.waitFor(thread, wait * 1000);
+    if (!stillRunning(now)) this.o.state.markShown(now.id, now.updatedAt);
+    return { thread: now, duplicate, waiting: stillRunning(now) };
+  }
+
+  private waitFor(thread: Thread, ms: number): Promise<Thread> {
+    return new Promise((resolve) => {
+      let latest = thread;
+      const set = this.waiters.get(thread.id) ?? new Set();
+      this.waiters.set(thread.id, set);
+      const done = () => {
+        clearTimeout(timer);
+        set.delete(onChange);
+        if (set.size === 0) this.waiters.delete(thread.id);
+        resolve(latest);
+      };
+      const onChange = (t: Thread) => {
+        latest = t;
+        if (!stillRunning(t)) done();
+      };
+      const timer = setTimeout(done, ms);
+      set.add(onChange);
+      // It may have been answered before we started to listen.
+      void this.o.hub.thread(thread.id).then(onChange, () => {});
+    });
+  }
+
+  private async move(p: { run?: string; id?: string } & MoveInput): Promise<Thread> {
+    this.refuseSecrets(p.text, p.reasoning, p.evidence, p.next);
+    const active = p.run ? this.runs.get(p.run) : undefined;
+    if (p.run && !active) throw new Error("This run is not known to agentpost.");
+    const id = active?.thread.id ?? (await this.findThread(p.id)).id;
+    const { move, text, reasoning, evidence, next } = p;
+    const t = await this.o.hub.move(id, {
+      move, text, by: active ? "agent" : (p.by ?? "agent"),
+      ...(reasoning && { reasoning }), ...(evidence && { evidence }), ...(next && { next }),
+    });
+    if (t.side === "sender") this.o.state.markShown(t.id, t.updatedAt);
+    return t;
+  }
+
+  /** What your own agent should know about: answers, questions back to you, and new notes. */
+  private async news(project: string): Promise<Thread[]> {
+    const threads = await this.o.hub.threads(project, true);
+    const recent = this.o.now() - 7 * 24 * 3600 * 1000;
+    const fresh = threads.filter((t) =>
+      t.updatedAt > recent && !this.o.state.wasShown(t.id, t.updatedAt) &&
+      (t.kind === "note" ? t.side === "receiver" : t.side === "sender" && !stillRunning(t) && this.o.state.sentFrom(t.id) !== undefined));
+    return Promise.all(fresh.map((t) => this.o.hub.thread(t.id)));
+  }
+
+  private async inbox(cwd: string) {
+    const project = await this.projectFor(cwd);
+    const news = await this.news(project);
+    const open = (await this.o.hub.threads(project)).filter((t) => t.side);
+    for (const t of news) this.o.state.markShown(t.id, t.updatedAt);
+    return { account: this.o.account, project, members: await this.o.hub.members(project), news, open };
+  }
+
+  /** Called by a hook at the start of a turn in the owner's own session. */
+  private async nextTurn(p: { cwd: string; session: string; prompt: string }): Promise<string> {
+    const config = this.o.config();
+    const project = projectOf(p.cwd, config);
+    if (!project) return "";
+    const prompt = p.prompt.replace(/\s+/g, " ").trim().slice(0, 200);
+    this.o.state.addBreadcrumb(
+      { session: p.session, folder: p.cwd, branch: git(p.cwd, "branch", "--show-current"), prompt: findSecret(p.prompt) ? "(hidden: contains a secret)" : prompt },
+      this.o.now());
+    const repo = repoName(p.cwd);
+    const mine = (await this.news(project)).filter((t) => {
+      if (t.kind === "note") return t.repo === null || t.repo === repo;
+      const from = this.o.state.sentFrom(t.id)!;
+      return inside(from, resolve(p.cwd)) || inside(resolve(p.cwd), from);
+    });
+    for (const t of mine) this.o.state.markShown(t.id, t.updatedAt);
+    return mine.map(describeThread).join("\n\n");
+  }
+
+  private async status() {
+    const me = await this.o.hub.me();
+    const threads = await Promise.all(me.projects.map((p) => this.o.hub.threads(p.name)));
+    const midnight = new Date(this.o.now()).setHours(0, 0, 0, 0);
+    return {
+      me, connected: this.connected, threads: threads.flat(), approvals: this.o.state.pending(),
+      runsToday: this.o.state.runsSince(midnight), runsPerDay: this.o.config().runs_per_day,
+    };
+  }
+
+  private async approve(p: { id: number; approve: boolean; always?: boolean | string }) {
+    const a = this.o.state.approval(p.id);
+    if (!a) throw new Error(`There is no approval ${p.id}.`);
+    if (a.status !== "pending") throw new Error(`Approval ${p.id} was already ${a.status}.`);
+    const patterns = p.approve && p.always ? (typeof p.always === "string" ? [p.always] : exactPatterns(a)) : [];
+    if (!patterns) throw new Error("This command cannot be allowed for good, because it contains shell syntax. Approve it once instead.");
+    this.o.state.decide(p.id, p.approve ? "approved" : "refused");
+    for (const pattern of patterns) this.o.state.addAlways(a.project, pattern);
+    void this.check(a.thread).catch((e) => this.o.log(`check: ${(e as Error).message}`));
+    return { approval: a, patterns };
+  }
+}
+
+/** The other side's agent still has the next move, so an answer may come soon. */
+const stillRunning = (t: ThreadSummary) => t.state.status === "open" && t.state.waiting.on === "agent" && t.state.waiting.side !== t.side;
+const lastText = (t: Thread) => t.messages.at(-1)?.text ?? t.text;
+export const short = (id: string) => id.slice(0, 8);
+export const describeCall = (c: ToolCall) =>
+  c.tool === "Bash" ? String(c.input.command) : `${c.tool} ${String(c.input.file_path ?? c.input.path ?? JSON.stringify(c.input))}`;

@@ -1,0 +1,32 @@
+#!/bin/bash
+# End to end with real Claude runs (uses your Claude login): a hub, and two people on "separate machines".
+set -u
+src=$(cd "$(dirname "$0")/../../src" && pwd); T=$(mktemp -d "${TMPDIR:-/tmp}/agentpost-live-XXXX")
+export AGENTPOST_DB=$T/hub.sqlite PORT=${PORT:-18790}
+n() { node --disable-warning=ExperimentalWarning "$@"; }
+hub() { n "$src/hub/main.ts" "$@"; }
+as() { local who=$1; shift; AGENTPOST_HOME=$T/$who n "$src/client/cli.ts" "$@"; }
+hub serve > "$T/hub.log" 2>&1 & hubpid=$!
+trap 'as ana stop; as ben stop; kill $hubpid; echo "logs: $T"' EXIT
+sleep 1; hub project-create shop
+for who in ana ben; do
+  code=$(hub account-create $who | grep -o 'invite_[A-Za-z0-9_-]*'); hub member-add shop $who
+  mkdir -p "$T/$who-code/shop/src" "$T/$who-code/shop/bin"; cd "$T/$who-code/shop"; git init -q
+  echo 'project = "shop"' > .agentpost.toml
+  as $who login "http://localhost:$PORT" "$code" | head -1
+  sed -i '1i notifications = false' "$T/$who/config.toml" 2>/dev/null || echo 'notifications = false' > "$T/$who/config.toml"
+done
+printf '// Staging cache is off unless this is "1".\nexport const cacheOn = process.env.SHOP_STAGING_CACHE === "1";\n' > "$T/ben-code/shop/src/cache.ts"
+printf '#!/bin/sh\necho "$@" >> %s/infra.log\necho "worker-1 CrashLoopBackOff exit=137"\n' "$T" > "$T/ben-code/shop/bin/staging-status"; chmod +x "$T/ben-code/shop/bin/staging-status"
+as ben add "$T/ben-code/shop"; as ben status
+session() { # an ordinary session of ana with the agentpost tools
+  (cd "$T/ana-code/shop"; env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT AGENTPOST_HOME="$T/ana" timeout 75 claude -p "$1" --model haiku --strict-mcp-config --setting-sources "" --permission-mode dontAsk --allowedTools mcp__agentpost \
+    --mcp-config "{\"mcpServers\":{\"agentpost\":{\"command\":\"node\",\"args\":[\"$src/client/cli.ts\",\"mcp\"]}}}")
+}
+echo "=== question"; time session "Use agentpost to ask ben which env var turns on the staging cache in the shop repo, and which value. Then tell me his answer."
+echo "=== needs approval"
+( for _ in $(seq 60); do as ben approve | grep -q staging-status && { as ben approve; as ben approve "$(as ben approve | grep -oE '^ +[0-9]+' | head -1 | tr -d ' ')"; break; }; sleep 0.5; done ) &
+session "Use agentpost to ask ben to check the state of the staging worker by running ./bin/staging-status worker in his shop checkout. Then tell me what it said."
+echo "infra command ran: $(cat "$T/infra.log")"
+as ana status; id=$(sqlite3 "$AGENTPOST_DB" 'select id from threads limit 1' 2>/dev/null || true); [ -n "$id" ] && as ana thread "$id"
+cat "$T/ben/daemon.log"
