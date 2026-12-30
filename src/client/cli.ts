@@ -6,6 +6,7 @@ import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
 import type { Me, Thread, ThreadSummary, WorkItem } from "../shared/api.ts";
 import { claude } from "./adapters/claude.ts";
+import { codexAdapter } from "./adapters/codex.ts";
 import { addFolder, ensureHome, loadConfig, loadCredentials, paths, projectOf, saveCredentials } from "./config.ts";
 import { Daemon, describeCall, short } from "./daemon.ts";
 import type { FetchResult } from "./exchange.ts";
@@ -75,7 +76,7 @@ async function start() {
   const state = new State(paths().state);
   const slack = loadSlack();
   const daemon = new Daemon({
-    hub: new HubClient(credentials.hub, credentials.token), account: credentials.account, state, adapter: claude, notify: desktopNotify,
+    hub: new HubClient(credentials.hub, credentials.token), account: credentials.account, state, adapter: (agent) => (agent === "codex" ? codexAdapter : claude), notify: desktopNotify,
     ...(slack && { chat: (o) => new Slack({ ...o, settings: slack }) }),
   });
   const server = await serveLocal(daemon.handle);

@@ -103,7 +103,7 @@ function judgeCommand(command: string, rules: GuardRules): Verdict {
 }
 const USE_FILE_TOOLS: Verdict = {
   decision: "redirect",
-  reason: "Use the Read, Grep and Glob tools to look at files, and run read-only git commands on their own. These need no approval.",
+  reason: "Use the tools for reading, searching and listing files, and run read-only git commands on their own. These need no approval.",
 };
 const quote = (w: string) => (/^[\w@%+=:,./-]+$/.test(w) ? w : `'${w.replaceAll("'", `'\\''`)}'`);
 

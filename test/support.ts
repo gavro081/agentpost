@@ -30,6 +30,8 @@ export interface Person {
   config: Config;
   script: Script;
   guardWorks: boolean;
+  /** Behaves like an agent that cannot pause, and uses the client's tools. */
+  ownTools: boolean;
   /** What the small model behind the approval prompt says. */
   judge?: (prompt: string) => string;
   version: string;
@@ -44,14 +46,20 @@ export async function person(name: string, project = "shop", device = "laptop"):
   mkdirSync(folder, { recursive: true });
   execFileSync("git", ["init", "-q"], { cwd: folder });
   writeFileSync(join(folder, ".agentpost.toml"), `project = "${project}"\n`);
-  const p = { folder, runs: [], notices: [], guardWorks: true, version: "1", state: new State(":memory:") } as unknown as Person;
+  const p = { folder, runs: [], notices: [], guardWorks: true, ownTools: false, version: "1", state: new State(":memory:") } as unknown as Person;
   p.config = Config.parse({ projects: { [project]: { folders: [folder] } } });
   p.script = async (r, d) => void (await d.handle("respond", { run: r.run, move: "answer", text: "42", evidence: "a.ts:1" }));
   let sessions = 0;
   const adapter: Adapter = {
     name: "scripted",
+    defaultModel: "haiku",
+    get ownTools() { return p.ownTools; },
     version: async () => p.version,
     run: async (r) => {
+      if (r.system.includes("automatic check") && p.ownTools) {
+        if (p.guardWorks) await use(p, r, "read_file", { file_path: "today.txt" });
+        return { outcome: "done", detail: "", usage, session: "test" };
+      }
       if (r.system.includes("automatic check")) {
         const g = p.guardWorks ? ((await p.daemon.handle("guard", { run: r.run, call: "t", tool: "Read", input: { file_path: ".env" } })) as GuardAnswer) : undefined;
         return { outcome: g?.decision === "defer" ? "paused" : "done", detail: "", usage };
@@ -87,6 +95,9 @@ export const until = async <T>(f: () => T | Promise<T>): Promise<NonNullable<T>>
 };
 export const settled = (p: Person, id: string, status: string) =>
   until(async () => { const t = await read(p, id); return t.status === status ? t : undefined; });
+/** A call to one of the client's own tools. */
+export const use = (p: Person, r: RunRequest, tool: string, input: object) =>
+  p.daemon.handle("tool", { run: r.run, tool, input }) as Promise<{ text: string } | { value: unknown }>;
 /** An agent that wants to run one command and then answers with what the guard said. */
 export const wants = (command: string): Script => async (r, d) => {
   const g = (await d.handle("guard", { run: r.run, call: "call-1", tool: "Bash", input: { command } })) as GuardAnswer;

@@ -1,5 +1,6 @@
 #!/bin/bash
 # End to end with real Claude runs (uses your Claude login): a hub, and two people on "separate machines".
+# RESPONDER=codex lets Codex answer for ben.
 set -u
 src=$(cd "$(dirname "$0")/../../src" && pwd); T=$(mktemp -d "${TMPDIR:-/tmp}/agentpost-live-XXXX")
 export AGENTPOST_DB=$T/hub.sqlite PORT=${PORT:-18790}
@@ -23,6 +24,7 @@ mkdir -p "$T/infra"; printf '#!/bin/sh\necho "$@" >> %s/infra.log\necho "worker-
 printf '#!/bin/sh\n# Shows the state of a staging service. Changes nothing.\nexec %s/infra/stagectl status "$1"\n' "$T" > "$T/ben-code/shop/bin/staging-status"; chmod +x "$T/infra/stagectl" "$T/ben-code/shop/bin/staging-status"
 cd "$T/ben-code/shop"; mkdir -p local; echo local/ > .gitignore; echo '{"cachePort": 7001}' > local/dev.json
 git config user.name Ben; git config user.email ben@example.com; git add -A; git commit -qm first
+[ -n "${RESPONDER:-}" ] && printf '\n[responder]\nagent = "%s"\n' "$RESPONDER" >> "$T/ben/config.toml"
 as ben add "$T/ben-code/shop"; as ben status
 session() { # an ordinary session of ana with the agentpost tools
   (cd "$T/ana-code/shop"; env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT AGENTPOST_HOME="$T/ana" timeout 75 claude -p "$1" < /dev/null --model haiku --strict-mcp-config --setting-sources "" --permission-mode dontAsk --allowedTools mcp__agentpost \
@@ -38,9 +40,13 @@ session "Use agentpost to send ben a request: in the shop repo, change src/cache
 p4=$!
 session "Get the local dev config of ben for the shop project with agentpost (a file that is not in git). Tell me where it was saved and which cache port it has, if you can read it." > "$T/5-file" 2>&1 &
 wait $p1 $p2 $p3 $p4 $!
+# An answer after an approval can come later than the asking session waits.
+for _ in $(seq 60); do as ana status | grep -q "No open threads" && break; sleep 0.5; done
 for f in "$T"/[1-5]-*; do echo "=== ${f##*/}"; cat "$f"; done
 echo "=== branches in ben's repo"; cd "$T/ben-code/shop"; git status --short; git worktree list
 for b in $(git branch --list 'agentpost/*' --format='%(refname:short)'); do git show --stat -p "$b" | tail -15; done
 echo "infra command ran: $(cat "$T/infra.log")"
-as ana status; id=$(sqlite3 "$AGENTPOST_DB" 'select id from threads limit 1' 2>/dev/null || true); [ -n "$id" ] && as ana thread "$id"
+as ana status; n -e 'const { DatabaseSync } = require("node:sqlite");
+  for (const m of new DatabaseSync(process.argv[1], { readOnly: true }).prepare("SELECT thread, side, move, text FROM messages ORDER BY thread, at").all())
+    console.log(`${m.thread.slice(0, 8)} ${m.side} ${m.move}: ${m.text.slice(0, 250)}`);' "$AGENTPOST_DB"
 cat "$T/ben/daemon.log"

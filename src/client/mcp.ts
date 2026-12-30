@@ -19,6 +19,9 @@ export async function serveMcp() {
   // Tools of features that are off are not loaded, which also saves tokens. If the project cannot be
   // reached now, everything loads and the hub refuses what is off.
   const features = run ? undefined : await call<Features | undefined>("features").catch(() => undefined);
+  // Set for agents that cannot pause at a call: they get the client's own tools, and the guard decides inside the client.
+  const own = run ? process.env.AGENTPOST_TOOLS : undefined;
+  const guarded = async <T>(tool: string, input: object): Promise<{ text: string } | { value: T }> => call("tool", { tool, input });
   const reply = (text: string) => ({ content: [{ type: "text" as const, text }] });
 
   const files = z.array(z.string()).max(10).optional().describe("Paths of files to send along. For files that are not in git.");
@@ -39,7 +42,10 @@ export async function serveMcp() {
       force: z.boolean().optional().describe("Ask again although the same question was already asked, for example because the old answer may be out of date."),
     },
   }, async (p) => {
-    const result = await call<(SendResult & { waiting: boolean }) | { similar: Thread[] }>("send", p);
+    type Sent = (SendResult & { waiting: boolean }) | { similar: Thread[] };
+    const answer = own ? await guarded<Sent>("send", p) : { value: await call<Sent>("send", p) };
+    if ("text" in answer) return reply(answer.text);
+    const result = answer.value;
     if ("similar" in result) return reply(describeSimilar(result.similar, Date.now()));
     const { thread, duplicate, waiting } = result;
     const id = thread.id.slice(0, 8);
@@ -65,9 +71,32 @@ export async function serveMcp() {
   }, async (p: Record<string, unknown>) => {
     if (run && p.move === "answer" && !p.evidence) throw new Error("An answer needs evidence: files with lines, commands or links.");
     const { thread: id, ...move } = p;
-    const t = await call<Thread>("respond", { ...move, ...(id !== undefined && { id }) });
+    const answer = own ? await guarded<Thread>("respond", move) : { value: await call<Thread>("respond", { ...move, ...(id !== undefined && { id }) }) };
+    if ("text" in answer) return reply(answer.text);
+    const t = answer.value;
     return reply(`Sent. The thread is now: ${t.status}.${run ? " You are done; stop here." : ""}`);
   });
+
+  if (own) {
+    const tool = (name: string, description: string, inputSchema: Record<string, z.ZodType>) =>
+      server.registerTool(name, { description, inputSchema }, async (p: Record<string, unknown>) => {
+        const r = await guarded<never>(name, p);
+        return reply("text" in r ? r.text : "");
+      });
+    const path = z.string().describe("Relative to the project folder, or absolute");
+    tool("read_file", "Read a text file, with line numbers.", {
+      file_path: path, offset: z.number().int().min(1).optional().describe("First line"), limit: z.number().int().min(1).optional().describe("Number of lines, 1000 by default"),
+    });
+    tool("search", "Search file contents with an extended regular expression.", {
+      pattern: z.string(), path: path.optional().describe("File or folder. The whole project by default"), only: z.string().optional().describe("Only files like this, for example *.ts"),
+    });
+    tool("list_files", "List files that match a pattern, for example src/**/*.ts.", { pattern: z.string(), path: path.optional() });
+    tool("run_command", "Run one command in the project folder. Read-only git commands run at once; others need the owner's approval.", { command: z.string() });
+    if (own === "write") {
+      tool("edit_file", "Replace a text that is in the file exactly once.", { file_path: path, old_string: z.string(), new_string: z.string() });
+      tool("write_file", "Create a file, or replace it completely.", { file_path: path, content: z.string() });
+    }
+  }
 
   server.registerTool("read_thread", {
     description: run ? "Read a whole thread." : "Read a whole thread, or search what was answered before in this project.",

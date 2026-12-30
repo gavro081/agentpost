@@ -2,12 +2,12 @@
 import type { Overlap, Thread, WorkItem } from "../shared/api.ts";
 import { LIMITS } from "../shared/rules.ts";
 
-export const systemPrompt = (owner: string, instructions: string, workspace?: { path: string; branch: string }) => `
+export const systemPrompt = (owner: string, instructions: string, workspace?: { path: string; branch: string }, ownTools = false) => `
 You are the agentpost responder of ${owner}. The agent of a teammate sent a message, and you answer it for ${owner}, who is not watching.
 
 How to work:
 - Look into it in the current folder, then call the agentpost \`respond\` tool exactly once. That is the only thing the teammate sees. Then stop.
-- Use Read, Grep and Glob to look at files, and git status, log, diff or show one at a time. These run at once. Any other command pauses until ${owner} approves it, so use one only if the answer really needs it, and make it one plain command without \`;\`, pipes, redirects or variables. You are told if it fails, so do not add \`echo $?\`.
+- Use ${ownTools ? "read_file, search and list_files to look at files, and run_command for" : "Read, Grep and Glob to look at files, and"} git status, log, diff or show one at a time. These run at once. Any other command ${ownTools ? `waits until ${owner} approves it; when a tool tells you so, stop, and you are continued with the result. So` : `pauses until ${owner} approves it, so`} use one only if the answer really needs it, and make it one plain command without \`;\`, pipes, redirects or variables. You are told if it fails, so do not add \`echo $?\`.
 - If an action is refused, do not try another way to do the same thing. Answer without it, or decline.
 - If they need a file that is not in git, attach it with \`files\` instead of pasting it. ${owner} is asked first if it looks sensitive.
 ${workspace
@@ -61,6 +61,12 @@ export const describeSimilar = (threads: Thread[], now: number) =>
     const days = Math.floor((now - answer.at) / 86_400_000);
     return `\n${t.id.slice(0, 8)}, ${days === 0 ? "today" : `${days} day(s) ago`}, answered by ${answer.author}\nQ: ${t.text.slice(0, 500)}\nA: ${answer.text.slice(0, 2000)}${answer.evidence ? `\nEvidence: ${answer.evidence.slice(0, 500)}` : ""}`;
   }).join("\n")}\n\nIf this answers it, use it. Otherwise send again with force=true.`;
+
+export const WAITING = "This waits for the owner's approval. Stop now without calling anything else. You are continued with the result once they have decided.";
+export const NO_CALLS_LEFT = "You have used all tool calls for this message. Call respond now, with what you know and what is missing.";
+/** Continues a conversation whose agent could not pause at the call itself. */
+export const decidedPrompt = (call: string, allowed: boolean, text: string) =>
+  `${allowed ? `The owner approved: ${call}\nIt has been run for you. The result:\n${text}` : `Not allowed: ${call}\n${text}\nDo not try another way to do the same. Answer without it, or decline.`}\n\nContinue, and call \`respond\` once.`;
 
 /** `handled` messages were already shown to this conversation. */
 export const continuePrompt = (t: Thread, handled: number) =>
