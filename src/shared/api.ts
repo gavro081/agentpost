@@ -7,6 +7,9 @@ const text = z.string().trim().min(1).max(TEXT_LIMIT);
 const optional = z.string().trim().max(TEXT_LIMIT).optional();
 const name = z.string().trim().min(1).max(100);
 const by = z.enum(["agent", "human"]);
+/** Ids of uploaded files to attach. */
+const files = z.array(z.string().max(100)).max(10).default([]);
+const path = z.string().min(1).max(1000);
 
 export const LoginBody = z.strictObject({ code: z.string().min(1).max(200), device: name });
 
@@ -19,6 +22,7 @@ export const SendBody = z.strictObject({
   parent: z.string().max(100).optional(),
   /** Ask again even if the same question was asked before. */
   force: z.boolean().default(false),
+  files,
   by: by.default("agent"),
 });
 
@@ -28,6 +32,7 @@ export const MoveBody = z.strictObject({
   reasoning: optional,
   evidence: optional,
   next: optional,
+  files,
   by: by.default("agent"),
 });
 
@@ -35,6 +40,16 @@ export const Activity = z.enum(["idle", "working", "waiting for approval"]);
 export const ActivityBody = z.strictObject({ activity: Activity });
 export const Availability = z.enum(["available", "hold", "notify"]);
 export const AvailabilityBody = z.strictObject({ availability: Availability });
+
+export const UploadQuery = z.strictObject({ name: path });
+export const FileRequestBody = z.strictObject({ from: name, path, reason: z.string().trim().max(500).default("") });
+export const FileUpdateBody = z.discriminatedUnion("state", [
+  z.strictObject({ state: z.literal("asking") }),
+  z.strictObject({ state: z.literal("refused"), reason: z.string().max(500) }),
+]);
+export const SharedNamesBody = z.strictObject({
+  files: z.array(z.strictObject({ path, size: z.number().int().min(0), changed: z.number().int(), ask: z.boolean() })).max(5000),
+});
 
 export type SendInput = z.input<typeof SendBody>;
 export type MoveInput = z.input<typeof MoveBody>;
@@ -51,7 +66,42 @@ export interface Message {
   reasoning?: string;
   evidence?: string;
   next?: string;
+  files?: Attachment[];
   at: number;
+}
+
+export interface Attachment {
+  id: string;
+  name: string;
+  size: number;
+}
+
+/** requested: with the owner's client. asking: with the owner. ready: on the hub. */
+export type TransferState = "requested" | "asking" | "ready" | "collected" | "refused" | "expired";
+export interface Transfer {
+  id: string;
+  project: string;
+  owner: string;
+  receiver: string | null;
+  /** Your side. */
+  side: "owner" | "receiver";
+  path: string;
+  /** Why it was requested, or why it was refused. */
+  reason: string;
+  state: TransferState;
+  size: number;
+  hash: string;
+  thread: string | null;
+  /** Set when one particular device of the receiver asked for it. */
+  forThisDevice: boolean;
+  updatedAt: number;
+}
+export interface SharedName {
+  owner: string;
+  path: string;
+  size: number;
+  changed: number;
+  ask: boolean;
 }
 
 export interface ThreadSummary {
@@ -98,5 +148,7 @@ export interface Me {
 
 export interface HubEvent {
   id: number;
-  thread: string;
+  type: "thread" | "file";
+  /** Id of the thread or transfer that changed. */
+  ref: string;
 }

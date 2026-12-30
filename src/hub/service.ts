@@ -1,8 +1,9 @@
 // Everything a signed-in client can do. Membership is checked in every method.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { z } from "zod";
 import type {
-  Activity, Availability, HubEvent, Me, Member, Message, MoveBody, SendBody, SendResult, Thread, ThreadSummary,
+  Activity, Availability, FileRequestBody, FileUpdateBody, HubEvent, Me, Member, Message, MoveBody, SendBody, SendResult, SharedName,
+  SharedNamesBody, Thread, ThreadSummary, Transfer,
 } from "../shared/api.ts";
 import {
   applyMove, blocksDuplicate, closeByHuman, duplicateKey, expire, newBudget, openThread, reopenByHuman,
@@ -13,6 +14,9 @@ import type { Row, Store } from "./store.ts";
 
 const CLAIM_MS = 5 * 60 * 1000;
 const EVENT_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
+const FILE_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
+/** Uncollected files one person may have on the hub. */
+const FILE_QUOTA = 500 * 1024 * 1024;
 const notFound = () => new HubError(404, "not-found", "Not found, or not in one of your projects.");
 
 export interface Caller {
@@ -21,6 +25,8 @@ export interface Caller {
   device: number;
   deviceName: string;
 }
+
+type Notify = (type: HubEvent["type"], ref: string) => void;
 
 export class Hub {
   private readonly store: Store;
@@ -65,12 +71,7 @@ export class Hub {
   send(c: Caller, project: string, input: z.output<typeof SendBody>): SendResult {
     return this.write((notify) => {
       const projectId = this.projectId(c, project);
-      const to = this.store.one(
-        "SELECT a.id FROM accounts a JOIN memberships m ON m.account = a.id WHERE m.project = ? AND a.name = ?", projectId, input.to);
-      if (!to) {
-        const names = this.members(c, project).map((m) => m.name).filter((n) => n !== c.accountName);
-        throw new HubError(404, "no-such-member", `"${input.to}" is not in this project. Members: ${names.join(", ") || "nobody else yet"}.`);
-      }
+      const to = { id: this.member(c, project, projectId, input.to) };
       if (to.id === c.account) throw new HubError(400, "self", "You cannot send a message to yourself.");
 
       const key = duplicateKey(input.text);
@@ -101,8 +102,9 @@ export class Hub {
         id, projectId, input.repo ?? null, input.kind, c.account, to.id, JSON.stringify(step.state),
         step.state.status === "open" ? 1 : 0, budgetId, input.parent ?? null, key, now, now);
       this.saveBudget(budgetId, step.budget);
-      this.addMessage(id, "sender", c, input.by, "open", { text: input.text });
-      notify(id);
+      const seq = this.addMessage(id, "sender", c, input.by, "open", { text: input.text });
+      this.attach(c, input.files, id, seq, to.id, projectId, notify);
+      notify("thread", id);
       return { thread: this.view(c, id), duplicate: false };
     });
   }
@@ -115,9 +117,10 @@ export class Hub {
         "SELECT move FROM messages WHERE thread = ? AND side != ? AND move != 'open' ORDER BY seq DESC LIMIT 1", id, side);
       const step = applyMove(state, this.budget(row), { side, by: input.by }, input.move, last?.move as Move | undefined, this.now());
       this.saveBudget(row.budget, step.budget);
-      this.addMessage(id, side, c, input.by, input.move, input);
+      const seq = this.addMessage(id, side, c, input.by, input.move, input);
+      this.attach(c, input.files, id, seq, side === "sender" ? row.receiver : row.sender, row.project, notify);
       this.saveState(id, step.state);
-      notify(id);
+      notify("thread", id);
       return this.view(c, id);
     });
   }
@@ -127,7 +130,7 @@ export class Hub {
     return this.write((notify) => {
       const row = this.row(c, id);
       this.saveState(id, closeByHuman(this.fresh(row, notify), this.now()));
-      notify(id);
+      notify("thread", id);
       return this.view(c, id);
     });
   }
@@ -137,7 +140,7 @@ export class Hub {
       const step = reopenByHuman(this.fresh(row, notify), this.now());
       this.saveBudget(row.budget, step.budget);
       this.saveState(id, step.state);
-      notify(id);
+      notify("thread", id);
       return this.view(c, id);
     });
   }
@@ -159,7 +162,7 @@ export class Hub {
       if (row.claim_device !== c.device) throw new HubError(409, "not-claimed", "Another device is handling this thread.");
       if (row.activity === activity) return;
       this.store.run("UPDATE threads SET activity = ? WHERE id = ?", activity, id);
-      notify(id);
+      notify("thread", id);
     });
   }
 
@@ -175,17 +178,160 @@ export class Hub {
   }
 
   expireDue() {
-    if (!this.store.one("SELECT 1 FROM threads WHERE is_open = 1 LIMIT 1")) return;
     this.write((notify) => {
       for (const row of this.store.all("SELECT * FROM threads WHERE is_open = 1")) this.fresh(row, notify);
       this.store.run("DELETE FROM events WHERE at < ?", this.now() - EVENT_KEEP_MS);
+      const old = this.store.all(
+        "SELECT id FROM transfers WHERE state IN ('requested', 'asking', 'ready') AND updated < ?", this.now() - FILE_KEEP_MS);
+      for (const { id } of old) {
+        this.store.run("UPDATE transfers SET state = 'expired', updated = ? WHERE id = ?", this.now(), id);
+        this.store.run("DELETE FROM contents WHERE transfer = ?", id);
+        notify("file", id);
+      }
     });
+  }
+
+  // ---- files ----
+
+  /** Replaces the names this device shares in a project. Contents are never listed. */
+  publishNames(c: Caller, project: string, { files }: z.output<typeof SharedNamesBody>) {
+    this.store.run(
+      "INSERT INTO shared_names (project, account, device, files) VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET files = excluded.files",
+      this.projectId(c, project), c.account, c.device, JSON.stringify(files));
+  }
+  sharedNames(c: Caller, project: string): SharedName[] {
+    return this.store
+      .all(
+        `SELECT a.name, s.files FROM shared_names s JOIN accounts a ON a.id = s.account JOIN devices d ON d.id = s.device
+         JOIN memberships m ON m.project = s.project AND m.account = s.account WHERE s.project = ? ORDER BY a.name`,
+        this.projectId(c, project))
+      .flatMap((row) => (JSON.parse(row.files) as Omit<SharedName, "owner">[]).map((f) => ({ owner: row.name as string, ...f })));
+  }
+
+  requestFile(c: Caller, project: string, input: z.output<typeof FileRequestBody>): Transfer {
+    return this.write((notify) => {
+      const projectId = this.projectId(c, project);
+      const owner = this.member(c, project, projectId, input.from);
+      if (owner === c.account) throw new HubError(400, "self", "That is your own file.");
+      const same = this.store.one(
+        `SELECT id FROM transfers WHERE project = ? AND owner = ? AND receiver = ? AND receiver_device = ? AND path = ? AND state IN ('requested', 'asking')`,
+        projectId, owner, c.account, c.device, input.path);
+      if (same) return this.transfer(c, same.id);
+      const id = randomUUID();
+      this.store.run(
+        `INSERT INTO transfers (id, project, owner, receiver, receiver_device, path, reason, state, created, updated)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'requested', ?, ?)`,
+        id, projectId, owner, c.account, c.device, input.path, input.reason, this.now(), this.now());
+      notify("file", id);
+      return this.transfer(c, id);
+    });
+  }
+  /** Stores a file to be attached to a message. Nobody else can see it until then. */
+  upload(c: Caller, project: string, name: string, data: Buffer): Transfer {
+    return this.write(() => {
+      const id = randomUUID();
+      this.store.run(
+        "INSERT INTO transfers (id, project, owner, path, state, created, updated) VALUES (?, ?, ?, ?, 'ready', ?, ?)",
+        id, this.projectId(c, project), c.account, name, this.now(), this.now());
+      this.saveContent(c, id, data);
+      return this.transfer(c, id);
+    });
+  }
+  /** The owner's client sends a requested file. */
+  sendFile(c: Caller, id: string, data: Buffer): Transfer {
+    return this.write((notify) => {
+      this.requested(c, id);
+      this.saveContent(c, id, data);
+      notify("file", id);
+      return this.transfer(c, id);
+    });
+  }
+  updateFile(c: Caller, id: string, input: z.output<typeof FileUpdateBody>): Transfer {
+    return this.write((notify) => {
+      this.requested(c, id);
+      this.store.run(
+        "UPDATE transfers SET state = ?, reason = CASE WHEN ? = 'refused' THEN ? ELSE reason END, updated = ? WHERE id = ?",
+        input.state, input.state, input.state === "refused" ? input.reason : "", this.now(), id);
+      notify("file", id);
+      return this.transfer(c, id);
+    });
+  }
+  content(c: Caller, id: string): Buffer {
+    const t = this.transferRow(c, id);
+    const row = t.receiver === c.account && t.state === "ready" ? this.store.one("SELECT data FROM contents WHERE transfer = ?", id) : undefined;
+    if (!row) throw notFound();
+    return Buffer.from(row.data);
+  }
+  /** The receiver has saved the file, so the hub can forget it. */
+  collected(c: Caller, id: string) {
+    this.write((notify) => {
+      const t = this.transferRow(c, id);
+      if (t.receiver !== c.account) throw notFound();
+      if (t.state !== "ready") return;
+      this.store.run("UPDATE transfers SET state = 'collected', updated = ? WHERE id = ?", this.now(), id);
+      this.store.run("DELETE FROM contents WHERE transfer = ?", id);
+      notify("file", id);
+    });
+  }
+  /** Transfers in which this person still has something to do. */
+  openTransfers(c: Caller): Transfer[] {
+    this.expireDue();
+    return this.store
+      .all(
+        `SELECT t.id FROM transfers t JOIN memberships m ON m.project = t.project AND m.account = ?
+         WHERE (t.owner = ? AND t.state IN ('requested', 'asking')) OR (t.receiver = ? AND t.state = 'ready') ORDER BY t.created`,
+        c.account, c.account, c.account)
+      .map(({ id }) => this.transfer(c, id));
+  }
+  transfer(c: Caller, id: string): Transfer {
+    const t = this.transferRow(c, id);
+    return {
+      id, project: t.project_name, owner: t.owner_name, receiver: t.receiver_name, side: t.owner === c.account ? "owner" : "receiver",
+      path: t.path, reason: t.reason, state: t.state, size: t.size, hash: t.hash, thread: t.thread,
+      forThisDevice: t.receiver_device === null || t.receiver_device === c.device, updatedAt: t.updated,
+    };
+  }
+
+  private transferRow(c: Caller, id: string): Row {
+    const row = this.store.one(
+      `SELECT t.*, p.name AS project_name, o.name AS owner_name, r.name AS receiver_name FROM transfers t
+       JOIN memberships m ON m.project = t.project AND m.account = ? JOIN projects p ON p.id = t.project
+       JOIN accounts o ON o.id = t.owner LEFT JOIN accounts r ON r.id = t.receiver
+       WHERE t.id = ? AND (t.owner = ? OR t.receiver = ?)`, c.account, id, c.account, c.account);
+    if (!row) throw notFound();
+    return row;
+  }
+  private requested(c: Caller, id: string) {
+    const t = this.transferRow(c, id);
+    if (t.owner !== c.account) throw notFound();
+    if (t.state !== "requested" && t.state !== "asking") throw new HubError(409, "done", "This request was already handled.");
+    // The person may have left the project since asking.
+    if (!this.store.one("SELECT 1 FROM memberships WHERE project = ? AND account = ?", t.project, t.receiver))
+      throw new HubError(409, "left", "The receiver is no longer in this project.");
+  }
+  private saveContent(c: Caller, id: string, data: Buffer) {
+    const used = this.store.one("SELECT coalesce(sum(size), 0) AS n FROM transfers WHERE owner = ? AND state = 'ready'", c.account)!.n;
+    if (used + data.length > FILE_QUOTA) throw new HubError(413, "quota", "Too many of your files are waiting to be collected.");
+    this.store.run("INSERT INTO contents (transfer, data) VALUES (?, ?)", id, data);
+    this.store.run(
+      "UPDATE transfers SET state = 'ready', size = ?, hash = ?, updated = ? WHERE id = ?",
+      data.length, createHash("sha256").update(data).digest("hex"), this.now(), id);
+  }
+  private attach(c: Caller, ids: string[], thread: string, seq: number, receiver: number, project: number, notify: Notify) {
+    for (const id of ids) {
+      const done = this.store.run(
+        `UPDATE transfers SET thread = ?, seq = ?, receiver = ?, updated = ?
+         WHERE id = ? AND owner = ? AND project = ? AND receiver IS NULL AND state = 'ready'`,
+        thread, seq, receiver, this.now(), id, c.account, project);
+      if (done.changes !== 1) throw new HubError(400, "bad-file", "One of the attached files is not available any more. Send it again.");
+      notify("file", id);
+    }
   }
 
   // ---- events ----
 
   events(c: Caller, after: number): HubEvent[] {
-    return this.store.all("SELECT id, thread FROM events WHERE account = ? AND id > ? ORDER BY id LIMIT 500", c.account, after) as unknown as HubEvent[];
+    return this.store.all("SELECT id, type, ref FROM events WHERE account = ? AND id > ? ORDER BY id LIMIT 500", c.account, after) as unknown as HubEvent[];
   }
   /** Calls `wake` when there may be new events. While subscribed, the person counts as online. */
   subscribe(c: Caller, wake: () => void): () => void {
@@ -200,13 +346,15 @@ export class Hub {
   // ---- helpers ----
 
   /** Runs a change in a transaction, and wakes the people concerned once it is saved. */
-  private write<T>(work: (notify: (thread: string) => void) => T): T {
+  private write<T>(work: (notify: Notify) => T): T {
     const wake = new Set<number>();
     const result = this.store.transaction(() =>
-      work((thread) => {
-        const t = this.store.one("SELECT sender, receiver FROM threads WHERE id = ?", thread)!;
+      work((type, ref) => {
+        const t = this.store.one(
+          type === "thread" ? "SELECT sender, receiver FROM threads WHERE id = ?" : "SELECT owner AS sender, receiver FROM transfers WHERE id = ?", ref)!;
         for (const account of [t.sender, t.receiver]) {
-          this.store.run("INSERT INTO events (account, thread, at) VALUES (?, ?, ?)", account, thread, this.now());
+          if (account === null) continue;
+          this.store.run("INSERT INTO events (account, type, ref, at) VALUES (?, ?, ?, ?)", account, type, ref, this.now());
           wake.add(account);
         }
       }));
@@ -218,6 +366,13 @@ export class Hub {
     const row = this.store.one("SELECT p.id FROM projects p JOIN memberships m ON m.project = p.id WHERE p.name = ? AND m.account = ?", name, c.account);
     if (!row) throw notFound();
     return row.id;
+  }
+  private member(c: Caller, project: string, projectId: number, name: string): number {
+    const row = this.store.one(
+      "SELECT a.id FROM accounts a JOIN memberships m ON m.account = a.id WHERE m.project = ? AND a.name = ?", projectId, name);
+    if (row) return row.id;
+    const names = this.members(c, project).map((m) => m.name).filter((n) => n !== c.accountName);
+    throw new HubError(404, "no-such-member", `"${name}" is not in this project. Members: ${names.join(", ") || "nobody else yet"}.`);
   }
   private row(c: Caller, id: string): Row {
     const row = this.store.one(
@@ -233,12 +388,12 @@ export class Hub {
   }
 
   /** The current state, after expiring the thread if its time is up. */
-  private fresh(row: Row, notify: (thread: string) => void): ThreadState {
+  private fresh(row: Row, notify: Notify): ThreadState {
     const state = JSON.parse(row.state) as ThreadState;
     const expired = expire(state, this.now());
     if (!expired) return state;
     this.saveState(row.id, expired);
-    notify(row.id);
+    notify("thread", row.id);
     return expired;
   }
   private saveState(id: string, state: ThreadState) {
@@ -256,20 +411,24 @@ export class Hub {
   private addMessage(
     thread: string, side: Side, c: Caller, by: string, move: string,
     m: { text: string; reasoning?: string | undefined; evidence?: string | undefined; next?: string | undefined },
-  ) {
+  ): number {
     this.store.run(
       `INSERT INTO messages (thread, seq, side, author, by, move, text, reasoning, evidence, next, at)
        VALUES (?, (SELECT count(*) + 1 FROM messages WHERE thread = ?), ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       thread, thread, side, c.account, by, move, m.text, m.reasoning ?? null, m.evidence ?? null, m.next ?? null, this.now());
+    return this.store.one("SELECT max(seq) AS seq FROM messages WHERE thread = ?", thread)!.seq;
   }
 
   private view(c: Caller, id: string): Thread {
     this.row(c, id);
+    const files = this.store.all("SELECT id, path, size, seq FROM transfers WHERE thread = ? ORDER BY created", id);
+    const filesOf = (seq: number) => files.filter((f) => f.seq === seq).map((f) => ({ id: f.id, name: f.path, size: f.size }));
     const messages = this.store
       .all("SELECT m.*, a.name AS author_name FROM messages m JOIN accounts a ON a.id = m.author WHERE m.thread = ? ORDER BY m.seq", id)
       .map((m): Message => ({
         seq: m.seq, side: m.side, author: m.author_name, by: m.by, move: m.move, text: m.text, at: m.at,
         ...(m.reasoning && { reasoning: m.reasoning }), ...(m.evidence && { evidence: m.evidence }), ...(m.next && { next: m.next }),
+        ...(files.some((f) => f.seq === m.seq) && { files: filesOf(m.seq) }),
       }));
     return { ...this.summary(c, this.store.one(`${THREAD_SQL} WHERE t.id = ?`, id)!), messages };
   }

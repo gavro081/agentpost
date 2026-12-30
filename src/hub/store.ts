@@ -39,8 +39,26 @@ CREATE TABLE events (
 CREATE INDEX events_account ON events (account, id);
 `;
 
+const FILES = `
+ALTER TABLE events RENAME COLUMN thread TO ref;
+ALTER TABLE events ADD COLUMN type TEXT NOT NULL DEFAULT 'thread';
+CREATE TABLE transfers (
+  id TEXT PRIMARY KEY, project INTEGER NOT NULL REFERENCES projects, owner INTEGER NOT NULL REFERENCES accounts,
+  receiver INTEGER REFERENCES accounts, receiver_device INTEGER, path TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL, size INTEGER NOT NULL DEFAULT 0, hash TEXT NOT NULL DEFAULT '',
+  thread TEXT REFERENCES threads, seq INTEGER, created INTEGER NOT NULL, updated INTEGER NOT NULL
+);
+CREATE INDEX transfers_people ON transfers (owner, receiver, state);
+CREATE INDEX transfers_thread ON transfers (thread, seq);
+CREATE TABLE contents (transfer TEXT PRIMARY KEY REFERENCES transfers ON DELETE CASCADE, data BLOB NOT NULL);
+CREATE TABLE shared_names (
+  project INTEGER NOT NULL REFERENCES projects, account INTEGER NOT NULL REFERENCES accounts, device INTEGER NOT NULL,
+  files TEXT NOT NULL, PRIMARY KEY (project, device)
+);
+`;
+
 /** Each entry moves the database one version forward. Never edit an entry that has been released. */
-const MIGRATIONS = [SCHEMA];
+const MIGRATIONS = [SCHEMA, FILES];
 
 export type Row = Record<string, any>;
 

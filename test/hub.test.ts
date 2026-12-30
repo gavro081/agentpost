@@ -14,6 +14,8 @@ const call = async (who: string, method: "GET" | "POST" | "PUT", url: string, pa
 };
 const send = (who: string, to: string, text: string, extra = {}) =>
   call(who, "POST", "/projects/shop/threads", { to, text, kind: "question", ...extra });
+const raw = (who: string, method: "GET" | "PUT" | "POST", url: string, payload?: Buffer) =>
+  app.inject({ method, url, headers: { authorization: `Bearer ${tokens[who]}`, "content-type": "application/octet-stream" }, ...(payload && { payload }) });
 const move = (who: string, id: string, m: string, by = "agent") => call(who, "POST", `/threads/${id}/moves`, { move: m, text: m, by });
 
 beforeEach(() => {
@@ -142,11 +144,52 @@ describe("threads", () => {
   });
 });
 
+describe("files", () => {
+  const request = (who: string, from: string, path = "local/app.json") => call(who, "POST", "/projects/shop/files/request", { from, path });
+  it("a requested file goes to the one who asked, and is then forgotten", async () => {
+    const { id } = (await request("ana", "ben")).body;
+    expect((await request("ana", "ben")).body.id).toBe(id);
+    expect((await call("ben", "GET", "/transfers")).body).toMatchObject([{ id, side: "owner", state: "requested" }]);
+    const data = Buffer.from([0, 255, 1]);
+    expect((await raw("ana", "PUT", `/transfers/${id}/content`, data)).statusCode).toBe(404);
+    expect((await raw("ben", "PUT", `/transfers/${id}/content`, data)).json().state).toBe("ready");
+    expect((await raw("ben", "GET", `/transfers/${id}/content`)).statusCode).toBe(404);
+    expect((await raw("eve", "GET", `/transfers/${id}/content`)).statusCode).toBe(404);
+    expect((await raw("ana", "GET", `/transfers/${id}/content`)).rawPayload).toEqual(data);
+    await call("ana", "POST", `/transfers/${id}/collected`);
+    expect((await raw("ana", "GET", `/transfers/${id}/content`)).statusCode).toBe(404);
+    expect(store.one("SELECT count(*) AS n FROM contents")!.n).toBe(0);
+  });
+  it("attachments travel with a message, only to the other side", async () => {
+    const upload = async (who: string) => (await raw(who, "POST", "/projects/shop/files/upload?name=a.txt", Buffer.from("hi"))).json().id;
+    const mine = await upload("ana");
+    expect((await call("ben", "GET", `/transfers/${mine}`)).status).toBe(404);
+    expect((await send("ben", "ana", "not my file", { files: [mine] })).body.code).toBe("bad-file");
+    const { thread } = (await send("ana", "ben", "see file", { files: [mine] })).body;
+    expect(thread.messages[0].files).toEqual([{ id: mine, name: "a.txt", size: 2 }]);
+    expect((await send("ana", "ben", "again", { files: [mine] })).status).toBe(400);
+    expect((await raw("ben", "GET", `/transfers/${mine}/content`)).body).toBe("hi");
+  });
+  it("names are visible in the project only, files expire", async () => {
+    await call("ben", "PUT", "/projects/shop/files", { files: [{ path: "a", size: 1, changed: 1, ask: false }] });
+    expect((await call("ana", "GET", "/projects/shop/files")).body).toMatchObject([{ owner: "ben", path: "a" }]);
+    expect((await call("eve", "GET", "/projects/shop/files")).status).toBe(404);
+    const { id } = (await request("ana", "ben")).body;
+    clock += 8 * 24 * 3600 * 1000;
+    expect((await call("ben", "GET", "/transfers")).body).toEqual([]);
+    expect((await call("ana", "GET", `/transfers/${id}`)).body.state).toBe("expired");
+  });
+  it("too large a file is refused", async () => {
+    const { id } = (await request("ana", "ben")).body;
+    expect((await raw("ben", "PUT", `/transfers/${id}/content`, Buffer.alloc(25 * 1024 * 1024 + 1))).statusCode).toBe(413);
+  });
+});
+
 describe("events", () => {
   it("catches up after the last seen event, then streams new ones", async () => {
     const base = await app.listen({ port: 0, host: "127.0.0.1" });
     await send("ana", "ben", "one");
-    const seen: { id: number; thread: string }[] = [];
+    const seen: { id: number; ref: string }[] = [];
     const listen = async (after: number, count: number) => {
       const stop = new AbortController();
       const res = await fetch(`${base}/events?after=${after}`, { headers: { authorization: `Bearer ${tokens.ben}` }, signal: stop.signal });
@@ -166,6 +209,6 @@ describe("events", () => {
     expect(seen).toHaveLength(2);
     await send("ana", "ben", "three");
     await listen(seen[1]!.id, 1);
-    expect(new Set(seen.map((e) => e.thread)).size).toBe(3);
+    expect(new Set(seen.map((e) => e.ref)).size).toBe(3);
   });
 });
