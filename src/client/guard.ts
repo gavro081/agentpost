@@ -1,7 +1,7 @@
 // Decides about every tool call a responder is about to make. Pure, apart from resolving links on disk.
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, readlinkSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { inside } from "./config.ts";
 import { GIT_EXCLUSIONS, SEARCH_EXCLUSIONS, looksSecretPath } from "./secrets.ts";
 
@@ -36,24 +36,34 @@ export function judge(call: ToolCall, rules: GuardRules): Verdict {
     const v = judgeCommand(String(input.command ?? ""), rules);
     return v.decision === "allow" && v.updatedInput ? { ...v, updatedInput: { ...input, ...v.updatedInput } } : v;
   }
+  // Tools trim the path again, and would then open another file than the one that was checked.
+  if (FILE_TOOLS.has(tool)) {
+    const target = targetOf(input[pathKey(tool)], rules.folder);
+    if (target !== target.trim()) return { decision: "redirect", reason: "Paths that end in a space are not supported." };
+  }
   if (rules.ask.some((p) => p === tool)) return ask("on your always-ask list");
   if (tool === "Read" || tool === "Grep" || tool === "Glob") return judgeRead(tool, input, rules);
   if (tool === "Edit" || tool === "Write") return judgeWrite(tool, input, rules);
   if (tool.startsWith("mcp__") && rules.allow.includes(tool)) return allow("on your list");
   return UNLISTED;
 }
+const FILE_TOOLS = new Set(["Read", "Grep", "Glob", "Edit", "Write"]);
+const pathKey = (tool: string) => (tool === "Grep" || tool === "Glob" ? "path" : "file_path");
+/** `.git`, also with invisible characters that some file systems ignore. */
+const inGit = (path: string) => path.split("/").some((p) => p.replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g, "").toLowerCase() === ".git");
 const UNLISTED: Verdict = { decision: "ask", reason: "not on your list", unlisted: true };
 
 function judgeRead(tool: string, input: Record<string, unknown>, rules: GuardRules): Verdict {
-  const key = tool === "Read" ? "file_path" : "path";
+  const key = pathKey(tool);
   const target = targetOf(input[key], rules.folder);
   if (tool === "Read" && rules.readable?.some((f) => realPath(f) === target)) return allow("attached to this thread", { ...input, [key]: target });
   if (looksSecretPath(target)) return ask("this file looks like it contains secrets");
   if (![rules.folder, rules.workspace].some((f) => f && inside(realPath(f), target))) return ask("outside the project folder");
-  if (tool === "Glob") {
-    const pattern = String(input.pattern ?? "").trim();
-    if (/^[/~]/.test(pattern) || pattern.split("/").includes("..")) return ask("outside the project folder");
-  }
+  // The address of a remote can contain a password.
+  if (tool !== "Glob" && inGit(relative(realPath(rules.folder), target))) return ask("reads git's own files");
+  const pattern = String((tool === "Glob" ? input.pattern : input.only) ?? "").trim();
+  if (/^[/~]/.test(pattern) || pattern.split(/[/{},]/).includes(".."))
+    return { decision: "redirect", reason: "A pattern cannot leave its folder. Name the folder in `path` instead." };
   // What was checked is what runs: the tool gets the resolved path.
   const checked = input[key] === undefined ? input : { ...input, [key]: target };
   return allow("project file", tool === "Grep" ? skipSecrets(checked) : checked);
@@ -63,7 +73,7 @@ function judgeWrite(tool: string, input: Record<string, unknown>, rules: GuardRu
   const target = targetOf(input.file_path, rules.folder);
   if (!rules.workspace || !inside(realPath(rules.workspace), target)) return ask("changes a file outside the separate worktree");
   // `.git` decides which repository git works on and what it runs.
-  if (target.split("/").some((p) => p.toLowerCase() === ".git")) return ask("changes git's own files");
+  if (inGit(target)) return ask("changes git's own files");
   if (looksSecretPath(target)) return ask("this file looks like it contains secrets");
   return allow(`${tool} in the separate worktree`, { ...input, file_path: target });
 }
@@ -76,10 +86,21 @@ export const targetOf = (path: unknown, folder: string) =>
   realPath(resolve(folder, String(path ?? ".").trim().replace(/^~(?=$|\/)/, homedir())));
 
 /** Resolves links, also for a path whose last parts do not exist. */
-function realPath(path: string): string {
-  if (existsSync(path)) return realpathSync(path);
+function realPath(path: string, depth = 0): string {
+  try {
+    return realpathSync(path);
+  } catch {}
   const parent = dirname(path);
-  return parent === path ? path : join(realPath(parent), basename(path));
+  if (parent === path) return path;
+  const at = join(realPath(parent, depth), basename(path));
+  let link: string;
+  try {
+    link = readlinkSync(at);
+  } catch {
+    return at;
+  }
+  // A link to something that does not exist: writing to it would create that. Links in a circle lead nowhere.
+  return depth > 30 ? "/" : realPath(resolve(dirname(at), link), depth + 1);
 }
 
 const FILE_COMMANDS = new Set(["cat", "head", "tail", "grep", "rg", "find", "ls", "tree", "less", "wc", "pwd", "cd"]);

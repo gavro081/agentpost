@@ -1,8 +1,9 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { home } from "../config.ts";
 import { cliCommand } from "../self.ts";
+import { startAgent } from "./process.ts";
 import type { Adapter, RunRequest, RunResult } from "./adapter.ts";
 
 const MODEL = "gpt-6-luna";
@@ -20,7 +21,8 @@ async function switchedOff(): Promise<string[]> {
   const rows = stdout.trim().split("\n").map((l) => l.trim().split(/\s{2,}/));
   // Without this list we would not know what is on.
   if (!rows.some(([name, , on]) => name === "shell_tool" && (on === "true" || on === "false"))) throw new Error("Could not read the list of features of codex.");
-  const off = rows.filter(([name, , on]) => on !== "false" && !KEEP.has(name!)).map(([name]) => name!);
+  // All of them: the list follows the owner's settings, and a run does not.
+  const off = rows.map(([name]) => name!).filter((name) => !KEEP.has(name));
   known = { version: v, off };
   return off;
 }
@@ -45,10 +47,9 @@ interface Output {
 }
 function codex(args: string[], prompt: string, cwd: string, signal: AbortSignal): Promise<Output> {
   return new Promise((resolve) => {
-    const child = spawn("codex", args, { cwd, env: cleanEnv(), stdio: ["pipe", "pipe", "pipe"], signal, killSignal: "SIGTERM" });
+    const { child } = startAgent("codex", args, { cwd, env: cleanEnv(), signal, input: prompt });
     const out: Output = { text: [], problem: "", usage: { input: 0, cached: 0, output: 0 } };
     let buffer = "", errors = "", finished = false;
-    child.stdin.on("error", () => {}).end(prompt);
     child.stdout.setEncoding("utf8").on("data", (chunk) => {
       buffer += chunk;
       const lines = buffer.split("\n");

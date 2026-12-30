@@ -22,6 +22,10 @@ writeFileSync(join(root, "outside.txt"), "x");
 symlinkSync(join(root, "outside.txt"), join(folder, "link.txt"));
 symlinkSync(join(folder, ".env"), join(folder, "harmless.txt"));
 
+symlinkSync(join(root, "new-outside.txt"), join(folder, "dangling"));
+symlinkSync("circle", join(folder, "circle"));
+mkdirSync(join(folder, "inner"));
+
 const rules = { folder, allow: ["kubectl logs * -n staging", "make test", "mcp__grafana__query"], ask: ["kubectl logs billing **"] };
 const decide = (tool: string, input: Record<string, unknown>) => judge({ tool, input }, rules).decision;
 const bash = (command: string) => decide("Bash", { command });
@@ -106,7 +110,7 @@ describe("files", () => {
     expect(decide("Grep", { pattern: "x", path: ".env" })).toBe("ask");
     for (const path of ["/etc", " /etc", "~", "~/.config"]) expect(decide("Grep", { pattern: "x", path }), path).toBe("ask");
     expect(judge({ tool: "Grep", input: { pattern: "x", path: " src" } }, rules)).toMatchObject({ updatedInput: { path: join(folder, "src") } });
-    expect(decide("Glob", { pattern: "../**" })).toBe("ask");
+    expect(decide("Glob", { pattern: "../**" })).toBe("redirect");
     expect(decide("Glob", { pattern: "**/*.ts" })).toBe("allow");
   });
   it("asks for anything unknown", () => {
@@ -129,5 +133,29 @@ describe("secrets", () => {
       expect(findSecret(t), t).toBeDefined();
     for (const t of ["token: string", "password=<your password>", "API_KEY=$API_KEY", "set SHOP_CACHE=1", "https://a.b/c", "apiKey: process.env.KEY1234", "the token expires after 3600 seconds"])
       expect(findSecret(t), t).toBeUndefined();
+  });
+});
+
+describe("paths that try to be something else", () => {
+  const writing = { ...rules, workspace: folder };
+  const write = (file_path: string) => judge({ tool: "Write", input: { file_path, content: "x" } }, writing).decision;
+  it.each([".git /.", ".git\t/.", `${folder}/.git /.`, ".env\u00a0/.", "harmless.txt /."])("does not let %j be trimmed into another file", (p) => {
+    expect(write(p)).toBe("redirect");
+    expect(decide("Read", { file_path: p })).toBe("redirect");
+  });
+  it("sees through links to files that do not exist, and circles", () => {
+    expect(write("dangling")).toBe("ask");
+    expect(write("dangling/x")).toBe("ask");
+    expect(write("circle")).toBe("ask");
+    expect(write("inner/new/file.ts")).toBe("allow");
+  });
+  it.each([".git", ".GIT/config", "x/.g\u200cit/config", ".git/hooks/pre-commit"])("never writes %s by itself", (p) => expect(write(p)).toBe("ask"));
+  it("asks before searching git's own files", () => {
+    expect(decide("Grep", { pattern: "url", path: ".git" })).toBe("ask");
+    expect(decide("Read", { file_path: ".git/logs/HEAD" })).toBe("ask");
+  });
+  it.each(["../x", "a/../../x", "{..,src}/*", "/etc/*", "~/x"])("keeps the pattern %s in its folder", (pattern) => {
+    expect(decide("Glob", { pattern })).toBe("redirect");
+    expect(decide("Grep", { pattern: "x", only: pattern })).toBe("redirect");
   });
 });
