@@ -7,6 +7,7 @@ import type { FastifyInstance } from "fastify";
 import { afterEach, beforeEach } from "vitest";
 import type { Adapter, RunRequest, RunResult } from "../src/client/adapters/adapter.ts";
 import { Config } from "../src/client/config.ts";
+import type { Ping } from "../src/client/discord.ts";
 import { Daemon, type ChatOptions, type GuardAnswer } from "../src/client/daemon.ts";
 import { HubClient } from "../src/client/hub.ts";
 import { State, type Approval } from "../src/client/state.ts";
@@ -27,6 +28,7 @@ export interface Person {
   runs: RunRequest[];
   claims?: number;
   notices: string[];
+  pings: Ping[];
   config: Config;
   script: Script;
   /** Used in place of the scripted agent. */
@@ -48,7 +50,7 @@ export async function person(name: string, project = "shop", device = "laptop"):
   mkdirSync(folder, { recursive: true });
   execFileSync("git", ["init", "-q"], { cwd: folder });
   writeFileSync(join(folder, ".agentpost.toml"), `project = "${project}"\n`);
-  const p = { folder, runs: [], notices: [], guardWorks: true, ownTools: false, version: "1", state: new State(":memory:") } as unknown as Person;
+  const p = { folder, runs: [], notices: [], pings: [], guardWorks: true, ownTools: false, version: "1", state: new State(":memory:") } as unknown as Person;
   p.config = Config.parse({ projects: { [project]: { folders: [folder] } } });
   p.script = async (r, d) => void (await d.handle("respond", { run: r.run, move: "answer", text: "42", evidence: "a.ts:1" }));
   let sessions = 0;
@@ -78,7 +80,7 @@ export async function person(name: string, project = "shop", device = "laptop"):
       p.chat = { asked: [], synced: 0, decide: o.decide };
       return { ask: async (a) => void p.chat.asked.push(a), sync: async () => void p.chat.synced++, stop: () => {} };
     }, account: name, state: p.state, adapter: () => p.adapter ?? adapter, config: () => p.config,
-    notify: (title, body) => p.notices.push(`${title}: ${body}`), log: () => {},
+    notify: (title, body) => p.notices.push(`${title}: ${body}`), ping: async (x) => void p.pings.push(x), log: () => {},
   });
   void p.daemon.run();
   people.push(p);

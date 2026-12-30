@@ -11,6 +11,7 @@ import { exactPatterns, judge, skipSecrets, targetOf, type ToolCall, type Verdic
 import { Exchange, type Uploaded } from "./exchange.ts";
 import { listShared } from "./files.ts";
 import { HubRefusal, type HubClient } from "./hub.ts";
+import type { Ping } from "./discord.ts";
 import type { Notify } from "./notify.ts";
 import {
   JUDGE_SYSTEM, NO_CALLS_LEFT, WAITING, answerPrompt, continuePrompt, decidedPrompt, describeFirstEdit, describeOverlap, describeReceived, describeThread, judgePrompt, systemPrompt,
@@ -68,6 +69,8 @@ export interface DaemonOptions {
   adapter: Adapter | ((agent: string) => Adapter);
   notify: Notify;
   chat?: (o: ChatOptions) => Chat;
+  /** Tells the owner elsewhere that something needs them, without what was written. */
+  ping?: (p: Ping) => Promise<void>;
   config?: () => Config;
   now?: () => number;
   log?: (line: string) => void;
@@ -102,7 +105,7 @@ export class Daemon {
   private nextCheck: Promise<void> | undefined;
 
   constructor(options: DaemonOptions) {
-    this.o = { config: loadConfig, now: Date.now, log: (l) => console.log(new Date().toISOString(), l), ...options };
+    this.o = { config: loadConfig, now: Date.now, ping: async () => {}, log: (l) => console.log(new Date().toISOString(), l), ...options };
     const { hub, state, config, now, log } = this.o;
     this.chat = options.chat?.({ state, describe: describeCall, decide: (id, approve) => this.approve({ id, approve }), log });
     this.files = new Exchange({ hub, state, config, now, log, tell: (...a) => this.tellOnce(...a) });
@@ -228,19 +231,21 @@ export class Daemon {
       if (e instanceof HubRefusal && e.status === 404) return this.forget(id);
       throw e;
     }
+    // An agent that is waiting gets it directly, and stops waiting right here.
+    const waited = this.waiters.has(id);
     this.waiters.get(id)?.forEach((f) => f(t));
     if (t.state.status === "closed") {
       this.forget(id, t.messages.at(-1)!.side !== "receiver");
-      if (t.kind === "note" ? t.side === "receiver" : t.side === "sender") this.announce(t);
+      if (t.kind === "note" ? t.side === "receiver" : t.side === "sender" && !waited) this.announce(t);
       return;
     }
     const { waiting } = t.state;
     if (waiting.on === "both-humans" || (waiting.on === "human" && waiting.side === t.side)) {
-      this.tellOnce(`${t.id}:${t.messages.length}`, `${this.other(t)}: your decision is needed`, `${lastText(t)}\nagentpost thread ${short(t.id)}`);
+      this.tellOnce(`${t.id}:${t.messages.length}`, `${this.other(t)}: your decision is needed`, `${lastText(t)}\nagentpost thread ${short(t.id)}`, t);
       return;
     }
     if (waiting.on !== "agent" || waiting.side !== t.side) return;
-    if (t.side === "sender") return this.announce(t);
+    if (t.side === "sender") return waited ? undefined : this.announce(t);
     this.maybeRespond(t);
   }
 
@@ -271,14 +276,18 @@ export class Daemon {
     if (this.waiters.has(t.id) || this.o.state.wasShown(t.id, t.updatedAt)) return;
     // Old news after a long time offline is not worth a pop-up; it still appears in the next turn.
     if (this.o.now() - t.updatedAt < 24 * 3600 * 1000)
-      this.tellOnce(`${t.id}:${t.updatedAt}`, t.kind === "note" ? `Note from ${t.from}` : `${t.to}: ${t.status}`, lastText(t));
+      this.tellOnce(`${t.id}:${t.updatedAt}`, t.kind === "note" ? `Note from ${t.from}` : `${t.to}: ${t.status}`, lastText(t), t.kind === "note" ? undefined : t);
   }
-  private tellOnce(key: string, title: string, body: string) {
+  /** With a thread, or about an approval, it also goes out as a ping. */
+  private tellOnce(key: string, title: string, body: string, thread?: { id: string; project: string }) {
     if (this.told.has(key)) return;
     this.told.add(key);
     this.o.log(`notify: ${title}`);
     const approval = key.startsWith("approval:") && this.o.state.approval(Number(key.slice("approval:".length)));
     if (approval) void this.chat?.ask(approval).catch(this.chatFailed);
+    // Built from our own ids: the text above is someone else's and could name another approval.
+    const ping = approval ? { project: approval.project, command: `agentpost approve ${approval.id}` } : thread && { project: thread.project, command: `agentpost thread ${short(thread.id)}` };
+    if (ping) void this.o.ping({ title, ...ping }).catch((e: Error) => this.o.log(`ping: ${e.message}`));
     if (this.o.config().notifications) this.o.notify(title, body.slice(0, 300));
   }
   private chatFailed = (e: Error) => this.o.log(`chat: ${e.message}`);
@@ -293,7 +302,7 @@ export class Daemon {
     const key = `${t.id}:${t.messages.length}`;
     if (this.availability === undefined) return;
     if (this.availability !== "available") {
-      if (this.availability === "notify") this.tellOnce(key, `Question from ${t.from}`, `${lastText(t)}\nagentpost thread ${short(t.id)}`);
+      if (this.availability === "notify") this.tellOnce(key, `Question from ${t.from}`, `${lastText(t)}\nagentpost thread ${short(t.id)}`, t);
       return;
     }
     const config = this.o.config();

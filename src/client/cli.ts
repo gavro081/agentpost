@@ -10,6 +10,7 @@ import { codexAdapter } from "./adapters/codex.ts";
 import { opencodeAdapter } from "./adapters/opencode.ts";
 import { addFolder, ensureHome, loadConfig, loadCredentials, paths, projectOf, saveCredentials } from "./config.ts";
 import { Daemon, describeCall, short } from "./daemon.ts";
+import { checkDiscord, discordFile, helloDiscord, pingDiscord, saveDiscord } from "./discord.ts";
 import type { FetchResult } from "./exchange.ts";
 import { runHook } from "./hooks.ts";
 import { HubClient, checkAddress, login } from "./hub.ts";
@@ -42,6 +43,7 @@ Day to day
   usage [days]                        responder runs and tokens, 30 days by default
   work                                what everyone is working on
   slack [off]                         decide about approvals in Slack
+  discord [off]                       get a ping in a Discord channel when something needs you
   web                                 open the web page of your hub
   files                               what teammates can get from you, and what they got
   get <person> <path>                 get a file from a teammate
@@ -77,7 +79,7 @@ async function start() {
   const state = new State(paths().state);
   const slack = loadSlack();
   const daemon = new Daemon({
-    hub: new HubClient(credentials.hub, credentials.token), account: credentials.account, state, adapter: (agent) => ({ claude, codex: codexAdapter, opencode: opencodeAdapter })[agent]!, notify: desktopNotify,
+    hub: new HubClient(credentials.hub, credentials.token), account: credentials.account, state, adapter: (agent) => ({ claude, codex: codexAdapter, opencode: opencodeAdapter })[agent]!, notify: desktopNotify, ping: pingDiscord,
     ...(slack && { chat: (o) => new Slack({ ...o, settings: slack }) }),
   });
   const server = await serveLocal(daemon.handle);
@@ -234,6 +236,22 @@ Any other agent that supports MCP: add a server that runs
       // It reads the settings when it starts.
       await callDaemon("stop").catch(() => {});
       return console.log(a === "off" ? "Approvals are no longer sent to Slack. You can delete the Slack app." : "Connected. You should have a message from agentpost in Slack.");
+    }
+    case "discord": {
+      if (a === "off") {
+        rmSync(discordFile(), { force: true });
+        return console.log("No more pings in Discord. You can delete the webhook there.");
+      }
+      console.log('This needs a webhook: in Discord, open the channel settings, then Integrations, Webhooks.');
+      const input = createInterface({ input: process.stdin, output: process.stdout });
+      const webhook = await input.question("Webhook URL: ");
+      const who = await input.question("Who to @mention (a user ID, &ID for a role, or empty for nobody): ");
+      input.close();
+      const settings = checkDiscord(webhook, who);
+      await helloDiscord(settings);
+      ensureHome();
+      saveDiscord(settings);
+      return console.log("Connected. You should see a message from agentpost in the channel.");
     }
     case "web": {
       const url = await rpc<string>("web");

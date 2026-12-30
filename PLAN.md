@@ -241,6 +241,7 @@ A lightweight stand-in for tickets that agents keep up to date. It is **optional
 - `agentpost thread <id>`: the full conversation
 - `agentpost approve`, `close <id>`, `hold`: step in
 - `agentpost usage`: responder runs and tokens
+- `agentpost discord`: a ping in a Discord channel when something needs you, sent by your own client through a webhook. It names the person, the project and the command to run, never the text, because a whole channel can read it.
 
 From Stage 2 the hub also serves a small web page: threads, who is waiting on whom, work board, usage and members.
 
