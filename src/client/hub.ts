@@ -39,7 +39,7 @@ export const login = (hub: string, code: string, device: string) =>
 const enc = encodeURIComponent;
 
 export class HubClient {
-  private readonly base: string;
+  readonly base: string;
   private readonly token: string;
   constructor(base: string, token: string) {
     this.base = checkAddress(base);

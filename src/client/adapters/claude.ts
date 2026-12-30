@@ -58,7 +58,7 @@ function run(r: RunRequest, agentpostHome: string): Promise<RunResult> {
         cached: u.cache_read_input_tokens ?? 0, output: u.output_tokens ?? 0,
       };
       const base = { usage, ...(session && { session }) };
-      if (final?.stop_reason === "tool_deferred") return resolve({ ...base, outcome: "paused", detail: "" });
+      if (final?.stop_reason === "tool_deferred") return resolve({ ...base, outcome: "paused", detail: "", pausedAt: final.deferred_tool_use?.id });
       const detail = failure || String(final?.result || final?.subtype || errors.trim() || `claude exited with code ${code}`);
       if (retryAt !== undefined && (final?.is_error || code !== 0)) return resolve({ ...base, outcome: "limit", detail, retryAt });
       return resolve({ ...base, outcome: final && !final.is_error && !failure ? "done" : "error", detail });

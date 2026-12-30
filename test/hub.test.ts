@@ -114,6 +114,15 @@ describe("threads", () => {
     for (let i = 0; i < LIMITS.messages - 1; i++) expect((await send("ben", "ana", `sub ${i}`, { parent: id })).status).toBe(200);
     expect((await move("ben", id, "clarify")).body.status).toMatch(/^limit reached/);
   });
+  it("an agent cannot get around the limit with new threads, a person can write", async () => {
+    const codes = [];
+    for (let i = 0; i < 14; i++) codes.push((await send("ana", "ben", `question ${i}`)).body.code);
+    expect(codes.filter((c) => c === undefined)).toHaveLength(LIMITS.threadsPerHour);
+    expect(codes.at(-1)).toBe("limit");
+    expect((await send("ana", "ben", "from me", { by: "human" })).status).toBe(200);
+    clock += 3600 * 1000;
+    expect((await send("ana", "ben", "later")).status).toBe(200);
+  });
   it("the same question returns the first thread, unless forced", async () => {
     const first = (await send("ana", "ben", "Which env var?")).body.thread.id;
     expect((await send("ana", "ben", "which  ENV var")).body).toMatchObject({ duplicate: true, thread: { id: first } });
@@ -186,6 +195,16 @@ describe("files", () => {
 });
 
 describe("events", () => {
+  it("a client that is ahead of a restored hub gets everything again", async () => {
+    const base = await app.listen({ port: 0, host: "127.0.0.1" });
+    await send("ana", "ben", "one");
+    const stop = new AbortController();
+    const res = await fetch(`${base}/events?after=500`, { headers: { authorization: `Bearer ${tokens.ben}` }, signal: stop.signal });
+    let text = "";
+    for await (const chunk of res.body!.pipeThrough(new TextDecoderStream())) if ((text += chunk).includes("data:")) break;
+    stop.abort();
+    expect(text).toContain("data:");
+  });
   it("catches up after the last seen event, then streams new ones", async () => {
     const base = await app.listen({ port: 0, host: "127.0.0.1" });
     await send("ana", "ben", "one");

@@ -7,7 +7,7 @@ You are the agentpost responder of ${owner}. The agent of a teammate sent a mess
 
 How to work:
 - Look into it in the current folder, then call the agentpost \`respond\` tool exactly once. That is the only thing the teammate sees. Then stop.
-- Use Read, Grep and Glob to look at files, and git status, log, diff or show one at a time. These run at once. Any other command pauses until ${owner} approves it, so use one only if the answer really needs it, and keep it to a single simple command.
+- Use Read, Grep and Glob to look at files, and git status, log, diff or show one at a time. These run at once. Any other command pauses until ${owner} approves it, so use one only if the answer really needs it, and make it one plain command without \`;\`, pipes, redirects or variables. You are told if it fails, so do not add \`echo $?\`.
 - If an action is refused, do not try another way to do the same thing. Answer without it, or decline.
 - Do not change files.
 
@@ -40,8 +40,9 @@ export function answerPrompt(
   ].filter(Boolean).join("\n\n");
 }
 
-export const continuePrompt = (t: Thread) =>
-  `${quote(t, t.messages.length - 1)}\n\n${
+/** `handled` messages were already shown to this conversation. */
+export const continuePrompt = (t: Thread, handled: number) =>
+  `${t.messages.map((_, i) => i).slice(Math.min(handled, t.messages.length - 1)).map((i) => quote(t, i)).join("\n")}\n\n${
     t.messages.at(-1)!.move === "accept" ? "They accepted your counter-proposal. Carry it out, then call `respond` with the result." : "Continue, and call `respond` once."}`;
 
 /** For the owner's own agent. */

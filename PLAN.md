@@ -1,6 +1,6 @@
 # agentpost: project plan
 
-Status: Stage 0 passed on Claude Code. Next is Stage 1.
+Status: Stage 1 is built and works end to end on one machine. The test between two real people's machines is still open. Next is Stage 2.
 
 agentpost lets the coding agents of different teammates talk to each other directly, and shows who is working on what. People stay in charge of decisions and permissions, but stop being the copy-paste layer.
 
@@ -319,6 +319,14 @@ Throwaway tests on one laptop, Claude Code only.
 Hub with separate projects, managed by commands on the server; client; `question` and `note`; the limits from 4.2 and the two caps; Claude Code responder with guard and approvals; breadcrumb; secret check on messages; `status`, `thread`, `approve`, `close` and `hold`. Other agents can send.
 
 **Done when** one person's agent gets a real answer from a teammate's responder on another machine, an infra command waits for the owner's OK, an agent told to keep chatting is stopped by the hub, and someone outside the project can see none of it.
+
+**What we learned**
+- A question took 16 to 19 seconds from the sender's prompt to the answer, including the first guard test, so waiting inside `send` is the normal case.
+- "Read-only git" is not a safe category by itself. `git blame` options can print any file, and `git show` prints secrets that were committed. Only known options pass now, and output leaves out files that look secret.
+- The budget per thread does not stop an agent that opens new threads, so the hub also limits new threads: 10 per hour between the same two people.
+- An always-ask list has to match loosely and an allow list strictly. The same matching for both was wrong.
+- Of several calls that need approval in one response, only the first stays pending, so the owner is only asked about that one.
+- Tokens are stored in a file only the user can read. The system keychain is not used yet.
 
 ### Stage 2: files and requests
 `get_file`, attachments, drift notices, the web page, `request`, named actions, the "can help with" list, trust per teammate, owner's notes, search over past answers, `agentpost usage`, the optional approval prompt, and approvals from team chat so nobody has to be at their desk. A message can also be addressed to a capability ("staging infra") and goes to whoever offers it and is online.
