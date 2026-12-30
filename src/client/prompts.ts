@@ -9,6 +9,7 @@ How to work:
 - Look into it in the current folder, then call the agentpost \`respond\` tool exactly once. That is the only thing the teammate sees. Then stop.
 - Use Read, Grep and Glob to look at files, and git status, log, diff or show one at a time. These run at once. Any other command pauses until ${owner} approves it, so use one only if the answer really needs it, and make it one plain command without \`;\`, pipes, redirects or variables. You are told if it fails, so do not add \`echo $?\`.
 - If an action is refused, do not try another way to do the same thing. Answer without it, or decline.
+- If they need a file that is not in git, attach it with \`files\` instead of pasting it. ${owner} is asked first if it looks sensitive.
 - Do not change files.
 
 Moves:
@@ -24,7 +25,8 @@ ${instructions && `\nInstructions from ${owner}:\n${instructions}`}`.trim();
 
 const quote = (t: Thread, seq: number) => {
   const m = t.messages[seq]!;
-  const extra = [m.reasoning && `Reasoning: ${m.reasoning}`, m.evidence && `Evidence: ${m.evidence}`, m.next && `Next: ${m.next}`].filter(Boolean);
+  const extra = [m.reasoning && `Reasoning: ${m.reasoning}`, m.evidence && `Evidence: ${m.evidence}`, m.next && `Next: ${m.next}`,
+    ...(m.files ?? []).map((f) => `Attached file: ${f.name}${f.local ? `, saved at ${f.local}` : " (still on its way)"}`)].filter(Boolean);
   // The message cannot close its own frame.
   return `<message from="${m.author}" type="${m.move === "open" ? t.kind : m.move}">\n${[m.text, ...extra].join("\n").replaceAll("</message", "< /message")}\n</message>`;
 };
@@ -44,6 +46,12 @@ export function answerPrompt(
 export const continuePrompt = (t: Thread, handled: number) =>
   `${t.messages.map((_, i) => i).slice(Math.min(handled, t.messages.length - 1)).map((i) => quote(t, i)).join("\n")}\n\n${
     t.messages.at(-1)!.move === "accept" ? "They accepted your counter-proposal. Carry it out, then call `respond` with the result." : "Continue, and call `respond` once."}`;
+
+export const describeReceived = (f: { owner: string; path: string; local: string | null; reason: string }) =>
+  f.local
+    ? `agentpost: the file "${f.path}" from ${f.owner} is saved at ${f.local}. ${ON_ARRIVAL}`
+    : `agentpost: ${f.owner} did not send "${f.path}": ${f.reason}`;
+export const ON_ARRIVAL = "It is outside the repo on purpose. If your user already has a file like it, show the difference and ask before replacing anything.";
 
 /** For the owner's own agent. */
 export function describeThread(t: Thread): string {

@@ -2,9 +2,10 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import type { Member, SendResult, Thread, ThreadSummary } from "../shared/api.ts";
+import type { Member, SendResult, SharedName, Thread, ThreadSummary } from "../shared/api.ts";
 import { callDaemon, ensureDaemon } from "./local.ts";
-import { describeThread } from "./prompts.ts";
+import type { FetchResult } from "./exchange.ts";
+import { ON_ARRIVAL, describeThread } from "./prompts.ts";
 
 export async function serveMcp() {
   // Set when this is a responder's tool server.
@@ -17,6 +18,8 @@ export async function serveMcp() {
   };
   const reply = (text: string) => ({ content: [{ type: "text" as const, text }] });
 
+  const files = z.array(z.string()).max(10).optional().describe("Paths of files to send along. For files that are not in git.");
+
   server.registerTool("send", {
     description:
       "Message a teammate's agent. kind=question asks something and waits for the answer; kind=note passes on something useful, with no reply. " +
@@ -26,6 +29,7 @@ export async function serveMcp() {
       to: z.string().describe("Teammate's name. `inbox` lists them."),
       kind: z.enum(["question", "note"]),
       text: z.string(),
+      files,
       force: z.boolean().optional().describe("Ask again although the same question was already asked, for example because the old answer may be out of date."),
     },
   }, async (p) => {
@@ -48,6 +52,7 @@ export async function serveMcp() {
       reasoning: z.string().optional().describe("Why, in a sentence or two"),
       evidence: z.string().optional().describe("Files with lines, commands, links. Required for answers."),
       next: z.string().optional().describe("What the other side should do now"),
+      files,
     },
   }, async (p: Record<string, unknown>) => {
     if (run && p.move === "answer" && !p.evidence) throw new Error("An answer needs evidence: files with lines, commands or links.");
@@ -62,15 +67,37 @@ export async function serveMcp() {
   }, async ({ thread }) => reply(JSON.stringify(await call("read_thread", { id: thread }), null, 1)));
 
   if (!run)
+    server.registerTool("get_file", {
+      description:
+        "Get a file that is not in git, such as a local config, from a teammate's machine. Without `path` it lists the files teammates share. " +
+        "If you only know roughly what you need, send a question instead.",
+      inputSchema: {
+        from: z.string().optional().describe("Teammate's name"),
+        path: z.string().optional().describe("Path as listed"),
+        search: z.string().optional().describe("Words to look for in the list"),
+        reason: z.string().optional().describe("Why you need it. Shown if the owner has to approve."),
+      },
+    }, async (p) => {
+      const r = await call<{ names: SharedName[] } | FetchResult>("get_file", p);
+      if ("names" in r) {
+        const lines = r.names.slice(0, 200).map((n) => `${n.owner}: ${n.path} (${n.size} bytes${n.ask ? ", needs their OK" : ""})`);
+        return reply(lines.length ? `${lines.join("\n")}${r.names.length > 200 ? `\n${r.names.length - 200} more; narrow it down with search` : ""}` : "No shared files found.");
+      }
+      if (r.local) return reply(`Saved at ${r.local}. ${ON_ARRIVAL}`);
+      if (r.state === "refused" || r.state === "expired") return reply(`Not sent: ${r.reason || r.state}`);
+      return reply(`${r.state === "asking" ? `${p.from} has to approve this first.` : `Waiting for ${p.from}'s machine.`} Carry on; you are told in a later turn when it arrives.`);
+    });
+
+  if (!run)
     server.registerTool("inbox", {
       description: "Teammates in this project, new answers and notes, and open threads.",
       inputSchema: {},
     }, async () => {
-      const i = await call<{ account: string; project: string; members: Member[]; news: Thread[]; open: ThreadSummary[] }>("inbox");
+      const i = await call<{ account: string; project: string; members: Member[]; news: Thread[]; open: ThreadSummary[]; files: string[] }>("inbox");
       return reply([
         `You are the agent of ${i.account} in project ${i.project}.`,
         `Teammates: ${i.members.filter((m) => m.name !== i.account).map((m) => `${m.name} (${m.online ? "online" : "offline"})`).join(", ") || "nobody yet"}`,
-        ...i.news.map(describeThread),
+        ...i.news.map(describeThread), ...i.files,
         i.open.length ? "Open threads:" : "No open threads.",
         ...i.open.map((t) => `- ${t.id.slice(0, 8)} ${t.from} → ${t.to}: ${t.text.slice(0, 120)} [${t.status}]`),
       ].join("\n"));

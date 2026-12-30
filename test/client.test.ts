@@ -1,108 +1,14 @@
-// A real hub and two clients, with a scripted agent in place of a model.
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { FastifyInstance } from "fastify";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { Adapter, RunRequest, RunResult } from "../src/client/adapters/adapter.ts";
-import { Config, addFolder, loadConfig } from "../src/client/config.ts";
-import { Daemon, type GuardAnswer } from "../src/client/daemon.ts";
-import { HubClient, checkAddress } from "../src/client/hub.ts";
-import { State } from "../src/client/state.ts";
-import { Admin } from "../src/hub/admin.ts";
-import { buildServer } from "../src/hub/server.ts";
-import { Store } from "../src/hub/store.ts";
+import { describe, expect, it } from "vitest";
+import type { RunRequest } from "../src/client/adapters/adapter.ts";
+import { addFolder, loadConfig } from "../src/client/config.ts";
+import type { Daemon } from "../src/client/daemon.ts";
+import { checkAddress } from "../src/client/hub.ts";
 import type { Thread } from "../src/shared/api.ts";
+import { admin, ask, person, read, root, settled, until, useHub, wants, type Script } from "./support.ts";
 
-const usage = { input: 10, cached: 0, output: 5 };
-type Script = (r: RunRequest, d: Daemon) => Promise<Partial<RunResult> | void>;
-
-interface Person {
-  daemon: Daemon;
-  state: State;
-  folder: string;
-  runs: RunRequest[];
-  claims?: number;
-  notices: string[];
-  config: Config;
-  script: Script;
-  guardWorks: boolean;
-  version: string;
-}
-
-let app: FastifyInstance, admin: Admin, url: string, root: string;
-const people: Person[] = [];
-
-async function person(name: string, project = "shop", device = "laptop"): Promise<Person> {
-  const { token } = admin.login(admin.invite(name), device);
-  const folder = join(root, `${name}-${device}`, "shop");
-  mkdirSync(folder, { recursive: true });
-  execFileSync("git", ["init", "-q"], { cwd: folder });
-  writeFileSync(join(folder, ".agentpost.toml"), `project = "${project}"\n`);
-  const p = { folder, runs: [], notices: [], guardWorks: true, version: "1", state: new State(":memory:") } as unknown as Person;
-  p.config = Config.parse({ projects: { [project]: { folders: [folder] } } });
-  p.script = async (r, d) => void (await d.handle("respond", { run: r.run, move: "answer", text: "42", evidence: "a.ts:1" }));
-  let sessions = 0;
-  const adapter: Adapter = {
-    name: "scripted",
-    version: async () => p.version,
-    run: async (r) => {
-      if (r.system.includes("automatic check")) {
-        const g = p.guardWorks ? ((await p.daemon.handle("guard", { run: r.run, call: "t", tool: "Read", input: { file_path: ".env" } })) as GuardAnswer) : undefined;
-        return { outcome: g?.decision === "defer" ? "paused" : "done", detail: "", usage };
-      }
-      p.runs.push(r);
-      return { outcome: "done", detail: "", usage, session: r.session ?? `s${++sessions}`, ...(await p.script(r, p.daemon)) };
-    },
-    runWithBrokenGuard: async () => ({ outcome: "done", detail: "refused", usage }),
-  };
-  p.daemon = new Daemon({
-    hub: new HubClient(url, token), account: name, state: p.state, adapter, config: () => p.config,
-    notify: (title, body) => p.notices.push(`${title}: ${body}`), log: () => {},
-  });
-  void p.daemon.run();
-  people.push(p);
-  return p;
-}
-const ask = (p: Person, to: string, text: string, extra = {}) =>
-  p.daemon.handle("send", { cwd: p.folder, to, kind: "question", text, wait: 3, ...extra }) as Promise<{ thread: Thread; waiting: boolean; duplicate: boolean }>;
-const read = (p: Person, id: string) => p.daemon.handle("read_thread", { id }) as Promise<Thread>;
-const until = async <T>(f: () => T | Promise<T>): Promise<NonNullable<T>> => {
-  for (let i = 0; i < 150; i++) {
-    const v = await f();
-    if (v) return v as NonNullable<T>;
-    await new Promise((r) => setTimeout(r, 20));
-  }
-  throw new Error(`timed out: ${f}`);
-};
-const settled = (p: Person, id: string, status: string) =>
-  until(async () => { const t = await read(p, id); return t.status === status ? t : undefined; });
-/** An agent that wants to run one command and then answers with what the guard said. */
-const wants = (command: string): Script => async (r, d) => {
-  const g = (await d.handle("guard", { run: r.run, call: "call-1", tool: "Bash", input: { command } })) as GuardAnswer;
-  if (g.decision === "defer") return { outcome: "paused", pausedAt: "call-1" };
-  await d.handle("respond", { run: r.run, move: g.decision === "allow" ? "answer" : "decline", text: g.reason, evidence: "x" });
-};
-
-beforeEach(async () => {
-  root = mkdtempSync(join(tmpdir(), "agentpost-client-"));
-  process.env.AGENTPOST_HOME = join(root, "home");
-  const store = new Store(":memory:");
-  admin = new Admin(store);
-  app = buildServer(store);
-  url = await app.listen({ port: 0, host: "127.0.0.1" });
-  admin.createProject("shop");
-  for (const n of ["ana", "ben"]) {
-    admin.createAccount(n);
-    admin.addMember("shop", n);
-  }
-});
-afterEach(async () => {
-  await Promise.all(people.splice(0).map((p) => p.daemon.stop()));
-  await app.close();
-  rmSync(root, { recursive: true, force: true });
-});
+useHub();
 
 describe("asking", () => {
   it("the answer comes back inside send", async () => {
@@ -292,7 +198,7 @@ describe("review findings", () => {
     admin.createProject("private");
     admin.addMember("private", "ben");
     const [ana, ben] = [await person("ana"), await person("ben")];
-    ben.config.projects.private = { folders: ["/private"] };
+    ben.config.projects.private = { folders: ["/private"], files: { share: [], ask: [], never: [] } };
     await ben.daemon.handle("next_turn", { cwd: "/private", session: "p", prompt: "hidden plan" });
     await ben.daemon.handle("next_turn", { cwd: ben.folder, session: "s", prompt: "visible work" });
     const other = await ask(ben, "ana", "unrelated", { wait: 0 });

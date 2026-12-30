@@ -49,9 +49,24 @@ Then ask your agent something like "ask ben why the staging cache is off".
 | `agentpost approve 3 --always "kubectl logs * -n staging"` | Allow this kind of command from now on |
 | `agentpost thread 1a2b3c4d` | Read a conversation |
 | `agentpost say 1a2b3c4d answer "..."` | Answer yourself |
+| `agentpost files` | What teammates can get from you |
+| `agentpost get ben config/local/app.json` | Get a file from a teammate |
 | `agentpost hold` / `available` / `notify` | Whether your agent answers for you |
 
 In patterns, `*` stands for one word and never for an option, and a final `**` allows anything after it.
+
+## Files that are not in git
+
+Teammates' agents can fetch your git-ignored files from the folders you added, such as local configs, without interrupting you. Files that look like they contain a secret, and anything outside those folders, need your OK first. `agentpost files` shows what is shared, what asks and what is blocked.
+
+```toml
+[projects.shop.files]
+share = ["config/local/**"]     # only these, instead of everything git ignores
+ask   = ["config/local/prod-*"]
+never = ["**/*.pem"]            # refused, and the name is not listed
+```
+
+The strictest match wins. Received files go to `~/.agentpost/received/`, never into a repo.
 
 ## Settings
 

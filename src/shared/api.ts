@@ -74,6 +74,8 @@ export interface Attachment {
   id: string;
   name: string;
   size: number;
+  /** Where the client saved it. Never set by the hub. */
+  local?: string;
 }
 
 /** requested: with the owner's client. asking: with the owner. ready: on the hub. */

@@ -20,7 +20,19 @@ CREATE TABLE sent (thread TEXT PRIMARY KEY, folder TEXT NOT NULL);
 CREATE TABLE shown (thread TEXT PRIMARY KEY, updated INTEGER NOT NULL);
 CREATE TABLE breadcrumbs (session TEXT PRIMARY KEY, project TEXT NOT NULL, folder TEXT NOT NULL, branch TEXT, prompt TEXT NOT NULL, at INTEGER NOT NULL);
 `;
-const MIGRATIONS = [SCHEMA];
+const FILES = `
+CREATE TABLE file_ok (receiver TEXT NOT NULL, path TEXT NOT NULL, sha TEXT NOT NULL, PRIMARY KEY (receiver, path, sha));
+CREATE TABLE received (
+  id TEXT PRIMARY KEY, project TEXT NOT NULL, owner TEXT NOT NULL, path TEXT NOT NULL, local TEXT, reason TEXT NOT NULL,
+  thread TEXT, shown INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL
+);
+CREATE TABLE given (
+  project TEXT NOT NULL, receiver TEXT NOT NULL, name TEXT NOT NULL, path TEXT NOT NULL, sha TEXT NOT NULL, at INTEGER NOT NULL,
+  PRIMARY KEY (project, receiver, path)
+);
+CREATE TABLE published (project TEXT PRIMARY KEY, hub TEXT NOT NULL, names TEXT NOT NULL);
+`;
+const MIGRATIONS = [SCHEMA, FILES];
 
 export interface Approval {
   id: number;
@@ -148,6 +160,45 @@ export class State {
   }
   wasShown(thread: string, updated: number): boolean {
     return (this.one("SELECT updated FROM shown WHERE thread = ?", thread)?.updated ?? -1) >= updated;
+  }
+
+  // ---- files ----
+  addFileOk(receiver: string, path: string, sha: string) {
+    this.run("INSERT OR IGNORE INTO file_ok VALUES (?, ?, ?)", receiver, path, sha);
+  }
+  isFileOk(receiver: string, path: string, sha: string): boolean {
+    return this.one("SELECT 1 FROM file_ok WHERE receiver = ? AND path = ? AND sha = ?", receiver, path, sha) !== undefined;
+  }
+  /** `local` is null when the file was refused; `reason` then says why. */
+  addReceived(f: { id: string; project: string; owner: string; path: string; local: string | null; reason: string; thread: string | null }, now: number) {
+    this.run("INSERT OR IGNORE INTO received (id, project, owner, path, local, reason, thread, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      f.id, f.project, f.owner, f.path, f.local, f.reason, f.thread, now);
+  }
+  received(id: string): { local: string | null } | undefined {
+    return this.one("SELECT local FROM received WHERE id = ?", id) as never;
+  }
+  /** Requested files that arrived, or were refused, after the agent stopped waiting. */
+  newReceived(project: string): { id: string; owner: string; path: string; local: string | null; reason: string }[] {
+    return this.all("SELECT * FROM received WHERE project = ? AND shown = 0 AND thread IS NULL ORDER BY at", project) as never;
+  }
+  markReceivedShown(id: string) {
+    this.run("UPDATE received SET shown = 1 WHERE id = ?", id);
+  }
+  addGiven(g: { project: string; receiver: string; name: string; path: string; sha: string }, now: number) {
+    this.run("INSERT OR REPLACE INTO given VALUES (?, ?, ?, ?, ?, ?)", g.project, g.receiver, g.name, g.path, g.sha, now);
+  }
+  givenSince(time: number): { project: string; receiver: string; name: string; path: string; sha: string; at: number }[] {
+    return this.all("SELECT * FROM given WHERE at >= ? ORDER BY at DESC", time) as never;
+  }
+  isPublished(project: string, signIn: string, names: string): boolean {
+    return this.one("SELECT 1 FROM published WHERE project = ? AND hub = ? AND names = ?", project, signIn, names) !== undefined;
+  }
+  setPublished(project: string, signIn: string, names: string) {
+    this.run("INSERT OR REPLACE INTO published VALUES (?, ?, ?)", project, signIn, names);
+  }
+  wasPublished(project: string, path: string): boolean {
+    const names = JSON.parse(this.one("SELECT names FROM published WHERE project = ?", project)?.names ?? "[]") as { path: string }[];
+    return names.some((n) => n.path === path);
   }
 
   // ---- breadcrumbs ----

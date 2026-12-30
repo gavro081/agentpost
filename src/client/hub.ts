@@ -1,5 +1,8 @@
 // Talks to the hub. The client always connects out; nothing connects to this machine.
-import type { Activity, Availability, HubEvent, Me, Member, MoveInput, SendInput, SendResult, Thread, ThreadSummary } from "../shared/api.ts";
+import { createHash } from "node:crypto";
+import type {
+  Activity, Availability, HubEvent, Me, Member, MoveInput, SendInput, SendResult, SharedName, Thread, ThreadSummary, Transfer,
+} from "../shared/api.ts";
 
 export class HubRefusal extends Error {
   readonly status: number;
@@ -21,16 +24,21 @@ export function checkAddress(address: string): string {
 }
 
 async function request<T>(base: string, token: string | undefined, method: string, path: string, body?: object): Promise<T> {
+  const res = await raw(base, token, method, path, body);
+  return (await res.json()) as T;
+}
+async function raw(base: string, token: string | undefined, method: string, path: string, body?: object): Promise<Response> {
+  const file = body instanceof Uint8Array;
   const res = await fetch(base + path, {
     method,
     redirect: "error",
-    signal: AbortSignal.timeout(20_000),
-    headers: { ...(token && { authorization: `Bearer ${token}` }), ...(body && { "content-type": "application/json" }) },
-    ...(body && { body: JSON.stringify(body) }),
+    signal: AbortSignal.timeout(path.includes("content") || file ? 5 * 60_000 : 20_000),
+    headers: { ...(token && { authorization: `Bearer ${token}` }), ...(body && { "content-type": file ? "application/octet-stream" : "application/json" }) },
+    ...(body && { body: file ? (body as Uint8Array<ArrayBuffer>) : JSON.stringify(body) }),
   });
+  if (res.ok) return res;
   const data = (await res.json().catch(() => ({}))) as { code?: string; message?: string };
-  if (!res.ok) throw new HubRefusal(res.status, data.code ?? "error", data.message ?? `The hub answered with ${res.status}.`);
-  return data as T;
+  throw new HubRefusal(res.status, data.code ?? "error", data.message ?? `The hub answered with ${res.status}.`);
 }
 
 export const login = (hub: string, code: string, device: string) =>
@@ -40,9 +48,12 @@ const enc = encodeURIComponent;
 
 export class HubClient {
   readonly base: string;
+  /** Differs for every sign-in, without giving away the token. */
+  readonly signIn: string;
   private readonly token: string;
   constructor(base: string, token: string) {
     this.base = checkAddress(base);
+    this.signIn = createHash("sha256").update(`${this.base} ${token}`).digest("hex").slice(0, 16);
     this.token = token;
   }
   private call<T>(method: string, path: string, body?: object) {
@@ -59,6 +70,19 @@ export class HubClient {
   reopen = (id: string) => this.call<Thread>("POST", `/threads/${enc(id)}/reopen`);
   claim = async (id: string) => (await this.call<{ claimed: boolean }>("POST", `/threads/${enc(id)}/claim`)).claimed;
   setActivity = (id: string, activity: Activity) => this.call("PUT", `/threads/${enc(id)}/activity`, { activity });
+
+  publishNames = (project: string, files: Omit<SharedName, "owner">[]) => this.call("PUT", `/projects/${enc(project)}/files`, { files });
+  sharedNames = (project: string) => this.call<SharedName[]>("GET", `/projects/${enc(project)}/files`);
+  requestFile = (project: string, body: { from: string; path: string; reason: string }) =>
+    this.call<Transfer>("POST", `/projects/${enc(project)}/files/request`, body);
+  upload = (project: string, name: string, data: Buffer) =>
+    this.call<Transfer>("POST", `/projects/${enc(project)}/files/upload?name=${enc(name)}`, data);
+  transfers = () => this.call<Transfer[]>("GET", "/transfers");
+  transfer = (id: string) => this.call<Transfer>("GET", `/transfers/${enc(id)}`);
+  updateFile = (id: string, body: { state: "asking" } | { state: "refused"; reason: string }) => this.call<Transfer>("PATCH", `/transfers/${enc(id)}`, body);
+  sendFile = (id: string, data: Buffer) => this.call<Transfer>("PUT", `/transfers/${enc(id)}/content`, data);
+  content = async (id: string) => Buffer.from(await (await raw(this.base, this.token, "GET", `/transfers/${enc(id)}/content`)).arrayBuffer());
+  collected = async (id: string) => void (await this.call("POST", `/transfers/${enc(id)}/collected`));
 
   /** One connection. Ends when it drops; the caller reconnects from the last event it handled. */
   async *events(after: number, signal: AbortSignal, onOpen: () => void): AsyncGenerator<HubEvent> {
