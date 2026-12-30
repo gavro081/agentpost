@@ -5,7 +5,7 @@ import type {
   Activity, Availability, HubEvent, Me, Member, Message, MoveBody, SendBody, SendResult, Thread, ThreadSummary,
 } from "../shared/api.ts";
 import {
-  applyMove, blocksDuplicate, closeByHuman, duplicateKey, expire, newBudget, openThread, reopenByHuman,
+  LIMITS, RuleError, applyMove, blocksDuplicate, closeByHuman, duplicateKey, expire, newBudget, openThread, reopenByHuman,
   type Budget, type Move, type Side, type ThreadState,
 } from "../shared/rules.ts";
 import { HubError, hash } from "./admin.ts";
@@ -81,6 +81,13 @@ export class Hub {
           .find((t) => blocksDuplicate(this.fresh(t, notify)));
         if (same) return { thread: this.view(c, same.id), duplicate: true };
       }
+
+      const opened = this.store.one(
+        `SELECT count(*) AS n FROM threads t JOIN messages m ON m.thread = t.id AND m.seq = 1
+         WHERE t.sender = ? AND t.receiver = ? AND t.created > ? AND m.by = 'agent'`,
+        c.account, to.id, this.now() - 60 * 60 * 1000)!.n;
+      if (input.by === "agent" && opened >= LIMITS.threadsPerHour)
+        throw new RuleError("limit", `Your agent has already opened ${opened} threads with ${input.to} in the last hour. Tell your user.`);
 
       let budgetId: number | bigint;
       let budget = newBudget();
@@ -184,6 +191,9 @@ export class Hub {
 
   // ---- events ----
 
+  lastEvent(): number {
+    return this.store.one("SELECT seq FROM sqlite_sequence WHERE name = 'events'")?.seq ?? 0;
+  }
   events(c: Caller, after: number): HubEvent[] {
     return this.store.all("SELECT id, thread FROM events WHERE account = ? AND id > ? ORDER BY id LIMIT 500", c.account, after) as unknown as HubEvent[];
   }

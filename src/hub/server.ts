@@ -16,7 +16,7 @@ declare module "fastify" {
 }
 
 export function buildServer(store: Store, now: () => number = Date.now): FastifyInstance {
-  const app = Fastify({ bodyLimit: 256 * 1024 });
+  const app = Fastify({ bodyLimit: 256 * 1024, forceCloseConnections: true });
   const hub = new Hub(store, now);
   const admin = new Admin(store, now);
   const token = (req: FastifyRequest) => /^Bearer (\S+)$/.exec(req.headers.authorization ?? "")?.[1] ?? "";
@@ -71,7 +71,8 @@ export function buildServer(store: Store, now: () => number = Date.now): Fastify
       const { after } = z.object({ after: z.coerce.number().int().min(0).default(0) }).parse(req.query);
       const { caller } = req;
       const key = token(req);
-      let last = after;
+      // After restoring an older database, a client may be ahead of us. It then gets everything again.
+      let last = after > hub.lastEvent() ? 0 : after;
       reply.hijack();
       const out = reply.raw;
       out.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", "x-accel-buffering": "no" });

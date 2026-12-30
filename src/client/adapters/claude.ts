@@ -1,0 +1,74 @@
+import { execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
+import { home } from "../config.ts";
+import { cliCommand, shellCommand } from "../self.ts";
+import type { Adapter, RunRequest, RunResult } from "./adapter.ts";
+
+// Markers of the session we may have been started from. Login and provider settings are kept.
+const SESSION_MARKERS = /^(CLAUDECODE|CLAUDE_CODE_(?!OAUTH|USE_|SKIP_|API_KEY|CLIENT_).*|CLAUDE_(PROJECT|PLUGIN|SESSION|ENV|EFFORT|PID).*)$/;
+
+function args(r: RunRequest): string[] {
+  const [command, ...rest] = cliCommand("mcp");
+  const settings = {
+    hooks: {
+      PreToolUse: [{
+        matcher: "*",
+        // Without onFailure, a guard that crashes or hangs would let file reads through.
+        hooks: [{ type: "command", command: shellCommand("hook", "guard"), timeout: 20, onFailure: "block" }],
+      }],
+    },
+  };
+  return [
+    "-p", ...(r.session ? ["--resume", r.session] : []), ...(r.prompt === undefined ? [] : [r.prompt]),
+    "--output-format", "stream-json", "--verbose", "--model", r.model, "--max-turns", String(r.turns),
+    "--append-system-prompt", r.system, "--tools", "Read,Grep,Glob,Bash", "--disable-slash-commands",
+    "--setting-sources", "", "--settings", JSON.stringify(settings), "--permission-mode", "dontAsk",
+    "--strict-mcp-config", "--mcp-config", JSON.stringify({ mcpServers: { agentpost: { command, args: rest } } }),
+    ...(r.mcpConfig ? [r.mcpConfig] : []),
+  ];
+}
+
+function run(r: RunRequest, agentpostHome: string): Promise<RunResult> {
+  return new Promise((resolve) => {
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !SESSION_MARKERS.test(k)));
+    const child = spawn("claude", args(r), {
+      cwd: r.folder, env: { ...env, AGENTPOST_RUN: r.run, AGENTPOST_HOME: agentpostHome },
+      stdio: ["ignore", "pipe", "pipe"], signal: r.signal, killSignal: "SIGTERM",
+    });
+    let buffer = "", errors = "", session: string | undefined, final: any, retryAt: number | undefined;
+    child.stdout.setEncoding("utf8").on("data", (chunk) => {
+      buffer += chunk;
+      const lines = buffer.split("\n");
+      buffer = lines.pop()!;
+      for (const line of lines) {
+        let e: any;
+        try { e = JSON.parse(line); } catch { continue; }
+        session = e.session_id ?? session;
+        if (e.type === "result") final = e;
+        if (e.type === "rate_limit_event" && e.rate_limit_info?.status === "rejected") retryAt = (e.rate_limit_info.resetsAt ?? 0) * 1000;
+      }
+    });
+    child.stderr.setEncoding("utf8").on("data", (d) => (errors = (errors + d).slice(-2000)));
+    let failure = "";
+    child.on("error", (e) => (failure = e.message));
+    child.on("close", (code) => {
+      const u = final?.usage ?? {};
+      const usage = {
+        input: (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0),
+        cached: u.cache_read_input_tokens ?? 0, output: u.output_tokens ?? 0,
+      };
+      const base = { usage, ...(session && { session }) };
+      if (final?.stop_reason === "tool_deferred") return resolve({ ...base, outcome: "paused", detail: "", pausedAt: final.deferred_tool_use?.id });
+      const detail = failure || String(final?.result || final?.subtype || errors.trim() || `claude exited with code ${code}`);
+      if (retryAt !== undefined && (final?.is_error || code !== 0)) return resolve({ ...base, outcome: "limit", detail, retryAt });
+      return resolve({ ...base, outcome: final && !final.is_error && !failure ? "done" : "error", detail });
+    });
+  });
+}
+
+export const claude: Adapter = {
+  name: "claude",
+  version: async () => (await promisify(execFile)("claude", ["--version"], { timeout: 15_000 })).stdout.trim(),
+  run: (r) => run(r, home()),
+  runWithBrokenGuard: (r) => run(r, "/nonexistent/agentpost"),
+};
