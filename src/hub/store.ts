@@ -83,8 +83,20 @@ CREATE TABLE usage (
 );
 `;
 
+const BOARD = `
+CREATE TABLE work (
+  id INTEGER PRIMARY KEY, project INTEGER NOT NULL REFERENCES projects, account INTEGER NOT NULL REFERENCES accounts, device INTEGER,
+  repo TEXT NOT NULL, branch TEXT NOT NULL, goal TEXT, approach TEXT, areas TEXT NOT NULL DEFAULT '[]', paths TEXT NOT NULL,
+  link TEXT, status TEXT NOT NULL, created INTEGER NOT NULL, updated INTEGER NOT NULL, UNIQUE (project, account, repo, branch)
+);
+CREATE TABLE overlaps (
+  id TEXT PRIMARY KEY, a INTEGER NOT NULL REFERENCES work, b INTEGER NOT NULL REFERENCES work, paths TEXT NOT NULL, updated INTEGER NOT NULL
+);
+ALTER TABLE threads ADD COLUMN work INTEGER REFERENCES work;
+`;
+
 /** Each entry moves the database one version forward. Never edit an entry that has been released. */
-const MIGRATIONS = [SCHEMA, FILES, PROFILES, ANSWERS, WEB];
+const MIGRATIONS = [SCHEMA, FILES, PROFILES, ANSWERS, WEB, BOARD];
 
 export type Row = Record<string, any>;
 

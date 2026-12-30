@@ -1,7 +1,7 @@
 import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import { z } from "zod";
 import {
-  ActivityBody, AvailabilityBody, FeaturesBody, FileRequestBody, FileUpdateBody, LoginBody, MoveBody, ProfileBody, SendBody, SharedNamesBody, UploadQuery, UsageBody,
+  ActivityBody, AvailabilityBody, FeaturesBody, FileRequestBody, FileUpdateBody, LoginBody, MoveBody, ProfileBody, ReportBody, SendBody, SharedNamesBody, StartWorkBody, UpdateWorkBody, UploadQuery, UsageBody,
 } from "../shared/api.ts";
 import { RuleError } from "../shared/rules.ts";
 import { Admin, HubError } from "./admin.ts";
@@ -91,6 +91,15 @@ export function buildServer(store: Store, now: () => number = Date.now): Fastify
       return { ok: true };
     });
 
+    api.put("/projects/:project/work", { bodyLimit: 2 * 1024 * 1024 }, (req) => {
+      hub.board.report(req.caller, project(req), ReportBody.parse(req.body));
+      return { ok: true };
+    });
+    api.post("/projects/:project/work", (req) => hub.board.start(req.caller, project(req), StartWorkBody.parse(req.body)));
+    api.patch("/projects/:project/work/:id", (req) => hub.board.update(req.caller, project(req), Number(id(req)), UpdateWorkBody.parse(req.body)));
+    api.get("/projects/:project/work", (req) => hub.board.list(req.caller, project(req)));
+    api.get("/projects/:project/overlaps", (req) => hub.board.overlaps(req.caller, project(req)));
+
     api.put("/projects/:project/files", { bodyLimit: 2 * 1024 * 1024 }, (req) => {
       hub.publishNames(req.caller, project(req), SharedNamesBody.parse(req.body));
       return { ok: true };
@@ -173,6 +182,7 @@ export function buildServer(store: Store, now: () => number = Date.now): Fastify
     web.get("/me", (req) => hub.me(req.caller));
     web.get("/projects/:project/members", (req) => hub.members(req.caller, project(req)));
     web.get("/projects/:project/threads", (req) => hub.threads(req.caller, project(req), false));
+    web.get("/projects/:project/work", (req) => hub.board.list(req.caller, project(req)));
     web.get("/projects/:project/usage", (req) => hub.usage(req.caller, project(req), days.parse(req.query).days));
     web.get("/threads/:id", (req) => hub.thread(req.caller, id(req)));
     web.post("/threads/:id/moves", (req) => hub.move(req.caller, id(req), { ...MoveBody.parse(req.body), by: "human", files: [] }));

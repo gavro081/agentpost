@@ -1,5 +1,5 @@
 // Everything the agents are told.
-import type { Thread } from "../shared/api.ts";
+import type { Overlap, Thread, WorkItem } from "../shared/api.ts";
 import { LIMITS } from "../shared/rules.ts";
 
 export const systemPrompt = (owner: string, instructions: string, workspace?: { path: string; branch: string }) => `
@@ -40,6 +40,7 @@ export function answerPrompt(
   const work = crumbs.map((c) => `- ${c.folder}${c.branch ? ` (${c.branch})` : ""}: ${c.prompt}`).join("\n");
   return [
     t.messages.map((_, i) => quote(t, i)).join("\n"),
+    t.work && `It is about the owner's work on branch ${t.work.branch}${t.work.goal ? `: ${t.work.goal}` : ""}.`,
     `You are in ${folder}${branch ? `, on branch ${branch}` : ""}.`,
     work && `What the owner's own sessions were doing recently, for context only (do not pass on more than needed):\n${work}`,
     notes.length > 0 &&
@@ -72,11 +73,30 @@ export const describeReceived = (f: { owner: string; path: string; local: string
     : `agentpost: ${f.owner} did not send "${f.path}": ${f.reason}`;
 export const ON_ARRIVAL = "It is outside the repo on purpose. If your user already has a file like it, show the difference and ask before replacing anything.";
 
+export const describeWork = (w: WorkItem) =>
+  `#${w.id} ${w.person}, repo ${w.repo}, branch ${w.branch}${w.stale ? " (inactive)" : ""}: ${w.goal ?? "(not declared, known from git)"}${
+    [w.approach && `\n  approach: ${w.approach}`, w.areas.length && `\n  areas: ${w.areas.join(", ")}`, w.link && `\n  merge request: ${w.link}`,
+      w.paths.length && `\n  changed files: ${w.paths.slice(0, 30).join(", ")}${w.paths.length > 30 ? ` and ${w.paths.length - 30} more` : ""}`].filter(Boolean).join("")}`;
+
+export const ON_OVERLAP = `Judge whether this is really the same or conflicting work. If it is likely, pause, tell your user, and send a question with \`work\` set to the item's number that proposes one of: you continue, I continue, or split it like this. If you do not agree, the people decide.
+If your user steps back, send what you found as a note with \`work\` set, so it is not lost.`;
+
+export const describeOverlap = (o: Overlap) =>
+  `agentpost: ${o.theirs.person} is changing the same files as you on another branch: ${o.paths.slice(0, 15).join(", ")}\n${describeWork(o.theirs)}\n${ON_OVERLAP}`;
+
+export const describeFirstEdit = (others: WorkItem[]) =>
+  others.length
+    ? `agentpost held back this first edit once, because teammates have work in progress in this repo:\n${others.slice(0, 15).map(describeWork).join("\n")}\n
+Compare this with your task before you change anything.
+- Likely the same or conflicting: do not write code. Send a question with \`work\` set to the item's number that proposes one of: you continue, I continue, or split it like this. Then tell your user and stop.
+- Unrelated: call the agentpost start_work tool with a one-line goal, then repeat the edit. It will not be held back again.`
+    : "agentpost: this work is not on the team's work board yet. Call the agentpost start_work tool with a one-line goal, so that teammates do not start the same.";
+
 /** For the owner's own agent. */
 export function describeThread(t: Thread): string {
   const id = t.id.slice(0, 8);
   const last = quote(t, t.messages.length - 1);
-  if (t.kind === "note") return `agentpost: a note from ${t.from} (thread ${id}). It needs no reply; decide with your user whether it matters.\n${last}`;
+  if (t.kind === "note") return `agentpost: a note from ${t.from} (thread ${id})${t.work ? `, about your work on ${t.work.branch}` : ""}. It needs no reply; decide with your user whether it matters.\n${last}`;
   const asked = `You asked ${t.to}: ${t.text.slice(0, 300)}`;
   if (t.state.status === "closed") {
     return t.messages.length > 1 && t.messages.at(-1)!.side === "receiver" && ["answered", "declined"].includes(t.state.outcome)

@@ -1,6 +1,6 @@
 # agentpost: project plan
 
-Status: Stage 1 is built and works end to end on one machine. The test between two real people's machines is still open. Next is Stage 2.
+Status: Stages 1 to 4 are built and work end to end on one machine, except approvals from team chat (Stage 2). The test between two real people's machines is still open. Next are the findings of the Stage 2 review, then team chat and Stage 5.
 
 agentpost lets the coding agents of different teammates talk to each other directly, and shows who is working on what. People stay in charge of decisions and permissions, but stop being the copy-paste layer.
 
@@ -338,10 +338,19 @@ Branches and changed paths from git, overlap warnings, and `list_work`. It is ch
 
 **Done when** two people editing the same files on different branches are both told.
 
+**What we learned**
+- Lock files and changelogs are changed by everyone, so they do not count as overlap.
+- A warning is given once per pair of branches, and again only when more files overlap.
+
 ### Stage 4: work board, declared part
 `start_work`, `update_work`, the first-edit reminder, overlap threads, insights attached to work items.
 
 **Done when** replaying the duplicate-feature case gets caught before the second person writes code.
+
+**What we learned** (`test/live/duplicate.sh`: one person already builds a CSV export, the other's agent is asked for an Excel download)
+- **A reminder after the first edit is too late.** Sonnet called `start_work` first, but Haiku wrote the code in both tries. The hook now runs before the edit and holds the first one back once per branch if teammates have work in progress in that repo.
+- With that, all six runs asked the teammate before writing code, also when the first person had declared nothing. In one, the two agents agreed on a split and the second wrote only its part. The runs without agentpost wrote the whole feature.
+- The answering agents wanted `git -C <their folder> diff` and paused for approval. The guard now accepts `-C` for the folder the run is in.
 
 ### Stage 5: Codex and OpenCode responders
 Test the open points in section 5, then build the two adapters. **Move this earlier if someone wants one of them to answer for them**; until then they can use Claude Code as their responder.

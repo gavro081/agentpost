@@ -127,6 +127,8 @@ const GIT_READS: Record<string, RegExp[]> = {
  * limited to this folder and get exclusions for secret files, which may be committed.
  */
 function readOnlyGit(words: string[], folder: string): string[] | undefined {
+  // Naming the folder it runs in anyway changes nothing.
+  if (words[0] === "git" && words[1] === "-C" && words[2]?.startsWith("/") && realPath(words[2]) === realPath(folder)) words = ["git", ...words.slice(3)];
   const [program, sub = "", ...rest] = words;
   const options = Object.hasOwn(GIT_READS, sub) ? GIT_READS[sub] : undefined;
   if (program !== "git" || !options) return undefined;

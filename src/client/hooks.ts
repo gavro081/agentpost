@@ -35,6 +35,16 @@ export async function runHook(name: string | undefined) {
     } catch {}
     return;
   }
+  if (name === "edit") {
+    try {
+      const h = await stdin();
+      const r = await callDaemon<{ hold: boolean; text: string } | undefined>("editing", { cwd: h.cwd }, 3000);
+      // Without a decision the normal permission rules of the session apply.
+      if (r) console.log(JSON.stringify({ hookSpecificOutput: {
+        hookEventName: "PreToolUse", ...(r.hold ? { permissionDecision: "deny", permissionDecisionReason: r.text } : { additionalContext: r.text }) } }));
+    } catch {}
+    return;
+  }
   console.error("Unknown hook.");
   process.exitCode = 2;
 }

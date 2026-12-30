@@ -14,12 +14,15 @@ const path = z.string().min(1).max(1000);
 export const LoginBody = z.strictObject({ code: z.string().min(1).max(200), device: name });
 
 export const SendBody = z.strictObject({
-  to: name,
+  /** May be left out when `work` is set: it then goes to the owner of that work. */
+  to: name.optional(),
   kind: z.enum(["question", "request", "note"]),
   text,
   /** Runs one of the receiver's named actions. No agent is involved. */
   action: z.strictObject({ name, params: z.record(z.string().max(100), z.string().max(200)).default({}) }).optional(),
   repo: name.optional(),
+  /** The work item this is about. */
+  work: z.number().int().optional(),
   /** The thread being handled when this one is opened. Shares its message budget. */
   parent: z.string().max(100).optional(),
   /** Ask again even if the same question was asked before. */
@@ -59,6 +62,45 @@ export const ProfileBody = z.strictObject({
     name, description: z.string().max(500), parameters: z.record(z.string().max(100), z.string().max(500)),
   })).max(100),
 });
+
+const branch = z.string().trim().min(1).max(250);
+const line = z.string().trim().min(1).max(500);
+export const ReportBody = z.strictObject({
+  items: z.array(z.strictObject({ repo: name, branch, paths: z.array(path).max(500), changed: z.number().int() })).max(50),
+});
+export type ReportInput = z.infer<typeof ReportBody>;
+export const StartWorkBody = z.strictObject({
+  repo: name, branch, goal: line, approach: z.string().trim().max(1000).optional(), areas: z.array(line).max(30).default([]),
+});
+export const UpdateWorkBody = z.strictObject({
+  goal: line.optional(), approach: z.string().trim().max(1000).optional(), areas: z.array(line).max(30).optional(),
+  status: z.enum(["active", "done"]).optional(), link: z.url({ protocol: /^https?$/ }).max(500).optional(),
+});
+export interface WorkItem {
+  id: number;
+  person: string;
+  repo: string;
+  branch: string;
+  /** Null when nobody declared it, and it is only known from git. */
+  goal: string | null;
+  approach: string | null;
+  areas: string[];
+  paths: string[];
+  link: string | null;
+  status: "active" | "done";
+  /** No activity for some days. */
+  stale: boolean;
+  updatedAt: number;
+  /** Threads about this work. */
+  notes: string[];
+}
+export interface Overlap {
+  id: string;
+  mine: WorkItem;
+  theirs: WorkItem;
+  paths: string[];
+  updatedAt: number;
+}
 
 export const FeaturesBody = z.strictObject({ files: z.boolean(), board: z.boolean() });
 export type Features = z.infer<typeof FeaturesBody>;
@@ -140,6 +182,8 @@ export interface ThreadSummary {
   /** One line for people and agents: who or what this is waiting for. */
   status: string;
   parent: string | null;
+  /** What it is about, if it is about someone's work. */
+  work: { id: number; goal: string | null; branch: string } | null;
   text: string;
   action: { name: string; params: Record<string, string> } | null;
   createdAt: number;
@@ -175,7 +219,7 @@ export interface Me {
 
 export interface HubEvent {
   id: number;
-  type: "thread" | "file";
-  /** Id of the thread or transfer that changed. */
+  type: "thread" | "file" | "overlap";
+  /** Id of what changed. */
   ref: string;
 }

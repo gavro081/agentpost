@@ -10,6 +10,7 @@ import {
   type Budget, type Move, type Side, type ThreadState,
 } from "../shared/rules.ts";
 import { HubError, hash, secret } from "./admin.ts";
+import { Board } from "./board.ts";
 import type { Row, Store } from "./store.ts";
 
 const CLAIM_MS = 5 * 60 * 1000;
@@ -28,16 +29,25 @@ export interface Caller {
   deviceName: string;
 }
 
-type Notify = (type: HubEvent["type"], ref: string) => void;
+export type Notify = (type: HubEvent["type"], ref: string) => void;
 
 export class Hub {
   private readonly store: Store;
   private readonly now: () => number;
   private readonly listeners = new Map<number, Set<() => void>>();
+  readonly board: Board;
 
   constructor(store: Store, now: () => number = Date.now) {
     this.store = store;
     this.now = now;
+    this.board = new Board(store, {
+      now, write: (work) => this.write(work),
+      project: (c, name) => {
+        const id = this.projectId(c, name);
+        this.needFeature(id, "board");
+        return id;
+      },
+    });
   }
 
   authenticate(token: string): Caller | undefined {
@@ -165,7 +175,11 @@ export class Hub {
   send(c: Caller, project: string, input: z.output<typeof SendBody>): SendResult {
     return this.write((notify) => {
       const projectId = this.projectId(c, project);
-      const to = { id: this.resolve(c, project, projectId, input.to) };
+      if (input.work !== undefined) this.needFeature(projectId, "board");
+      const owner = input.work !== undefined ? this.board.owner(projectId, input.work) : undefined;
+      if (owner === undefined && input.to === undefined) throw new HubError(400, "bad-request", "Who is it for?");
+      const to = { id: owner ?? this.resolve(c, project, projectId, input.to!) };
+      if (!this.store.one("SELECT 1 FROM memberships WHERE project = ? AND account = ?", projectId, to.id)) throw notFound();
       if (input.action && input.kind !== "request") throw new HubError(400, "bad-request", "An action is a request.");
       if (to.id === c.account) throw new HubError(400, "self", "You cannot send a message to yourself.");
 
@@ -184,7 +198,7 @@ export class Hub {
          WHERE t.sender = ? AND t.receiver = ? AND t.created > ? AND m.by = 'agent' AND (t.action IS NULL) = ?`,
         c.account, to.id, this.now() - 60 * 60 * 1000, input.action ? 0 : 1)!.n;
       if (input.by === "agent" && opened >= (input.action ? LIMITS.actionsPerHour : LIMITS.threadsPerHour))
-        throw new RuleError("limit", `Your agent has already opened ${opened} threads with ${input.to} in the last hour. Tell your user.`);
+        throw new RuleError("limit", `Your agent has already opened ${opened} threads with this person in the last hour. Tell your user.`);
 
       let budgetId: number | bigint;
       let budget = newBudget();
@@ -200,10 +214,10 @@ export class Hub {
       const step = openThread(input.kind, input.by, budget, now);
       const id = randomUUID();
       this.store.run(
-        `INSERT INTO threads (id, project, repo, kind, sender, receiver, state, is_open, budget, parent, dup_key, created, updated, action)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO threads (id, project, repo, kind, sender, receiver, state, is_open, budget, parent, dup_key, created, updated, action, work)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         id, projectId, input.repo ?? null, input.kind, c.account, to.id, JSON.stringify(step.state),
-        step.state.status === "open" ? 1 : 0, budgetId, input.parent ?? null, key, now, now, input.action ? JSON.stringify(input.action) : null);
+        step.state.status === "open" ? 1 : 0, budgetId, input.parent ?? null, key, now, now, input.action ? JSON.stringify(input.action) : null, input.work ?? null);
       this.saveBudget(budgetId, step.budget);
       const seq = this.addMessage(id, "sender", c, input.by, "open", { text: input.text });
       this.attach(c, input.files, id, seq, to.id, projectId, notify);
@@ -476,8 +490,11 @@ export class Hub {
     const wake = new Set<number>();
     const result = this.store.transaction(() =>
       work((type, ref) => {
-        const t = this.store.one(
-          type === "thread" ? "SELECT sender, receiver FROM threads WHERE id = ?" : "SELECT owner AS sender, receiver FROM transfers WHERE id = ?", ref)!;
+        const t = this.store.one({
+          thread: "SELECT sender, receiver FROM threads WHERE id = ?",
+          file: "SELECT owner AS sender, receiver FROM transfers WHERE id = ?",
+          overlap: "SELECT x.account AS sender, y.account AS receiver FROM overlaps o JOIN work x ON x.id = o.a JOIN work y ON y.id = o.b WHERE o.id = ?",
+        }[type], ref)!;
         for (const account of [t.sender, t.receiver]) {
           if (account === null) continue;
           this.store.run("INSERT INTO events (account, type, ref, at) VALUES (?, ?, ?, ?)", account, type, ref, this.now());
@@ -575,7 +592,8 @@ export class Hub {
     return {
       id: row.id, project: row.project_name, repo: row.repo, kind: row.kind, from: row.sender_name, to: row.receiver_name,
       side: row.sender === c.account ? "sender" : row.receiver === c.account ? "receiver" : null,
-      state, status: this.status(row, state), parent: row.parent, text: row.first_text, action: row.action ? JSON.parse(row.action) : null, createdAt: row.created, updatedAt: row.updated,
+      state, status: this.status(row, state), parent: row.parent,
+      work: row.work === null ? null : { id: row.work, goal: row.work_goal, branch: row.work_branch }, text: row.first_text, action: row.action ? JSON.parse(row.action) : null, createdAt: row.created, updatedAt: row.updated,
     };
   }
   private status(row: Row, state: ThreadState): string {
@@ -594,6 +612,7 @@ export class Hub {
 
 const THREAD_SQL = `
 SELECT t.*, p.name AS project_name, s.name AS sender_name, r.name AS receiver_name,
-  s.availability AS sender_availability, r.availability AS receiver_availability,
+  s.availability AS sender_availability, r.availability AS receiver_availability, w.goal AS work_goal, w.branch AS work_branch,
   (SELECT text FROM messages WHERE thread = t.id AND seq = 1) AS first_text
-FROM threads t JOIN projects p ON p.id = t.project JOIN accounts s ON s.id = t.sender JOIN accounts r ON r.id = t.receiver`;
+FROM threads t JOIN projects p ON p.id = t.project JOIN accounts s ON s.id = t.sender JOIN accounts r ON r.id = t.receiver
+LEFT JOIN work w ON w.id = t.work`;

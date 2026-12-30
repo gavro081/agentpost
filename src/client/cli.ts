@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { hostname } from "node:os";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
-import type { Me, Thread, ThreadSummary } from "../shared/api.ts";
+import type { Me, Thread, ThreadSummary, WorkItem } from "../shared/api.ts";
 import { claude } from "./adapters/claude.ts";
 import { addFolder, ensureHome, loadConfig, loadCredentials, paths, projectOf, saveCredentials } from "./config.ts";
 import { Daemon, describeCall, short } from "./daemon.ts";
@@ -13,6 +13,7 @@ import { HubClient, checkAddress, login } from "./hub.ts";
 import { callDaemon, ensureDaemon, serveLocal } from "./local.ts";
 import { serveMcp } from "./mcp.ts";
 import { desktopNotify } from "./notify.ts";
+import { describeWork } from "./prompts.ts";
 import { shellCommand } from "./self.ts";
 import { State, type Approval } from "./state.ts";
 
@@ -35,6 +36,7 @@ Day to day
   close <id> | reopen <id>            end or restart a conversation
   remember <id> | notes [--remove <n>]   answers of yours that your agent may reuse
   usage [days]                        responder runs and tokens, 30 days by default
+  work                                what everyone is working on
   web                                 open the web page of your hub
   files                               what teammates can get from you, and what they got
   get <person> <path>                 get a file from a teammate
@@ -117,9 +119,11 @@ async function main() {
 
   claude mcp add --scope user agentpost -- ${shellCommand("mcp")}
 
-and add this to "hooks" in ~/.claude/settings.json, so late answers and notes appear in your next turn:
+and add this to "hooks" in ~/.claude/settings.json. The first shows late answers and notes in your next turn,
+the second shows your agent what teammates are doing before its first edit on a branch:
 
-  "UserPromptSubmit": [{ "hooks": [{ "type": "command", "timeout": 5, "command": ${JSON.stringify(shellCommand("hook", "prompt"))} }] }]
+  "UserPromptSubmit": [{ "hooks": [{ "type": "command", "timeout": 5, "command": ${JSON.stringify(shellCommand("hook", "prompt"))} }] }],
+  "PreToolUse": [{ "matcher": "Edit|Write", "hooks": [{ "type": "command", "timeout": 5, "command": ${JSON.stringify(shellCommand("hook", "edit"))} }] }]
 
 Codex: run this once,
 
@@ -199,6 +203,10 @@ Any other agent that supports MCP: add a server that runs
       console.log(`Last ${days} days\n${"for".padEnd(16)}${"model".padEnd(20)}${"runs".padStart(6)}${"input".padStart(12)}${"from cache".padStart(12)}${"output".padStart(12)}`);
       for (const x of rows) console.log(`${x.sender.slice(0, 15).padEnd(16)}${x.model.slice(0, 19).padEnd(20)}${String(x.runs).padStart(6)}${n(x.input)}${n(x.cached)}${n(x.output)}`);
       return;
+    }
+    case "work": {
+      const items = await rpc<WorkItem[]>("list_work", { cwd: process.cwd() });
+      return console.log(items.map((w) => clean(describeWork(w))).join("\n") || "Nothing is in progress.");
     }
     case "web": {
       const url = await rpc<string>("web");

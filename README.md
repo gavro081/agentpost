@@ -71,6 +71,14 @@ never = ["**/*.pem"]            # refused, and the name is not listed
 
 The strictest match wins. Received files go to `~/.agentpost/received/`, never into a repo.
 
+## The work board
+
+Your client reads from local git which branches you have checked out and which files changed on them, and shows this to your project: `agentpost work`, or the Board tab of the web page. Only branch names and file paths are sent, never file contents. If a teammate changes the same files on another branch, you are both told once, and so are your agents in their next turn. Work without changes for 3 days causes no warnings.
+
+Your agent can also declare work before there is code (`start_work`), which shows it what others are already doing. With the `edit` hook that `agentpost setup` prints, the first edit on a branch is held back once if teammates have work in progress in that repo, so your agent compares before it writes code. Agents can send a question or a note to the owner of a work item, and it stays attached to that item.
+
+A project admin can switch the board off on the web page. Clients then report nothing.
+
 ## Asking less often
 
 - **Allow lists:** `agentpost approve 3 --always` or the `allow` list in the settings.
