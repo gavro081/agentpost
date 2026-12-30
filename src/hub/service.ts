@@ -2,7 +2,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { z } from "zod";
 import type {
-  Activity, Availability, FileRequestBody, FileUpdateBody, HubEvent, Me, Member, Message, MoveBody, SendBody, SendResult, SharedName,
+  Activity, Availability, FileRequestBody, FileUpdateBody, HubEvent, Me, Member, Message, MoveBody, Profile, SendBody, SendResult, SharedName,
   SharedNamesBody, Thread, ThreadSummary, Transfer,
 } from "../shared/api.ts";
 import {
@@ -61,9 +61,18 @@ export class Hub {
   members(c: Caller, project: string): Member[] {
     return this.store
       .all(
-        `SELECT a.id, a.name, a.availability, m.role FROM memberships m JOIN accounts a ON a.id = m.account WHERE m.project = ? ORDER BY a.name`,
+        `SELECT a.id, a.name, a.availability, m.role, f.profile FROM memberships m JOIN accounts a ON a.id = m.account
+         LEFT JOIN profiles f ON f.project = m.project AND f.account = m.account WHERE m.project = ? ORDER BY a.name`,
         this.projectId(c, project))
-      .map((m) => ({ name: m.name, role: m.role, availability: m.availability, online: this.listeners.has(m.id) }));
+      .map((m) => ({
+        name: m.name, role: m.role, availability: m.availability, online: this.listeners.has(m.id),
+        ...(m.profile ? (JSON.parse(m.profile) as Profile) : { helps: [], actions: [] }),
+      }));
+  }
+  setProfile(c: Caller, project: string, profile: Profile) {
+    this.store.run(
+      "INSERT INTO profiles (project, account, profile) VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET profile = excluded.profile",
+      this.projectId(c, project), c.account, JSON.stringify(profile));
   }
 
   // ---- threads ----
@@ -71,11 +80,13 @@ export class Hub {
   send(c: Caller, project: string, input: z.output<typeof SendBody>): SendResult {
     return this.write((notify) => {
       const projectId = this.projectId(c, project);
-      const to = { id: this.member(c, project, projectId, input.to) };
+      const to = { id: this.resolve(c, project, projectId, input.to) };
+      if (input.action && input.kind !== "request") throw new HubError(400, "bad-request", "An action is a request.");
       if (to.id === c.account) throw new HubError(400, "self", "You cannot send a message to yourself.");
 
       const key = duplicateKey(input.text);
-      if (!input.force) {
+      // An action is run anew each time, for example to see the latest logs.
+      if (!input.force && !input.action) {
         const same = this.store
           .all("SELECT * FROM threads WHERE project = ? AND sender = ? AND receiver = ? AND dup_key = ? AND kind = ? ORDER BY created DESC",
             projectId, c.account, to.id, key, input.kind)
@@ -85,9 +96,9 @@ export class Hub {
 
       const opened = this.store.one(
         `SELECT count(*) AS n FROM threads t JOIN messages m ON m.thread = t.id AND m.seq = 1
-         WHERE t.sender = ? AND t.receiver = ? AND t.created > ? AND m.by = 'agent'`,
-        c.account, to.id, this.now() - 60 * 60 * 1000)!.n;
-      if (input.by === "agent" && opened >= LIMITS.threadsPerHour)
+         WHERE t.sender = ? AND t.receiver = ? AND t.created > ? AND m.by = 'agent' AND (t.action IS NULL) = ?`,
+        c.account, to.id, this.now() - 60 * 60 * 1000, input.action ? 0 : 1)!.n;
+      if (input.by === "agent" && opened >= (input.action ? LIMITS.actionsPerHour : LIMITS.threadsPerHour))
         throw new RuleError("limit", `Your agent has already opened ${opened} threads with ${input.to} in the last hour. Tell your user.`);
 
       let budgetId: number | bigint;
@@ -104,10 +115,10 @@ export class Hub {
       const step = openThread(input.kind, input.by, budget, now);
       const id = randomUUID();
       this.store.run(
-        `INSERT INTO threads (id, project, repo, kind, sender, receiver, state, is_open, budget, parent, dup_key, created, updated)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO threads (id, project, repo, kind, sender, receiver, state, is_open, budget, parent, dup_key, created, updated, action)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         id, projectId, input.repo ?? null, input.kind, c.account, to.id, JSON.stringify(step.state),
-        step.state.status === "open" ? 1 : 0, budgetId, input.parent ?? null, key, now, now);
+        step.state.status === "open" ? 1 : 0, budgetId, input.parent ?? null, key, now, now, input.action ? JSON.stringify(input.action) : null);
       this.saveBudget(budgetId, step.budget);
       const seq = this.addMessage(id, "sender", c, input.by, "open", { text: input.text });
       this.attach(c, input.files, id, seq, to.id, projectId, notify);
@@ -377,12 +388,24 @@ export class Hub {
     if (!row) throw notFound();
     return row.id;
   }
+  /** A member's name, or something a member offers to help with: "staging infra". Prefers who can answer now. */
+  private resolve(c: Caller, project: string, projectId: number, to: string): number {
+    if (this.store.one("SELECT 1 FROM accounts a JOIN memberships m ON m.account = a.id WHERE m.project = ? AND a.name = ?", projectId, to))
+      return this.member(c, project, projectId, to);
+    const words = duplicateKey(to).split(" ").filter(Boolean);
+    const able = this.members(c, project).filter(
+      (m) => m.name !== c.accountName && words.length > 0 && m.helps.some((h) => words.every((w) => duplicateKey(h).split(" ").includes(w))));
+    const rank = (m: Member) => (m.online ? 2 : 0) + (m.availability === "available" ? 1 : 0);
+    const best = able.sort((a, b) => rank(b) - rank(a))[0];
+    return this.member(c, project, projectId, best?.name ?? to);
+  }
   private member(c: Caller, project: string, projectId: number, name: string): number {
     const row = this.store.one(
       "SELECT a.id FROM accounts a JOIN memberships m ON m.account = a.id WHERE m.project = ? AND a.name = ?", projectId, name);
     if (row) return row.id;
-    const names = this.members(c, project).map((m) => m.name).filter((n) => n !== c.accountName);
-    throw new HubError(404, "no-such-member", `"${name}" is not in this project. Members: ${names.join(", ") || "nobody else yet"}.`);
+    const others = this.members(c, project).filter((m) => m.name !== c.accountName)
+      .map((m) => (m.helps.length ? `${m.name} (${m.helps.join(", ")})` : m.name));
+    throw new HubError(404, "no-such-member", `Nobody in this project is called "${name}" or offers that. Members: ${others.join("; ") || "nobody else yet"}.`);
   }
   private row(c: Caller, id: string): Row {
     const row = this.store.one(
@@ -447,7 +470,7 @@ export class Hub {
     return {
       id: row.id, project: row.project_name, repo: row.repo, kind: row.kind, from: row.sender_name, to: row.receiver_name,
       side: row.sender === c.account ? "sender" : row.receiver === c.account ? "receiver" : null,
-      state, status: this.status(row, state), parent: row.parent, text: row.first_text, createdAt: row.created, updatedAt: row.updated,
+      state, status: this.status(row, state), parent: row.parent, text: row.first_text, action: row.action ? JSON.parse(row.action) : null, createdAt: row.created, updatedAt: row.updated,
     };
   }
   private status(row: Row, state: ThreadState): string {

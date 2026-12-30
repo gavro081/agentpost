@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { SharedName, Transfer } from "../shared/api.ts";
-import { forProject, home, repoName, type Config } from "./config.ts";
+import { forProject, home, repoName, trustIn, type Config } from "./config.ts";
 import { judgeFile, listFolder, locate, readForSending } from "./files.ts";
 import { HubRefusal, type HubClient } from "./hub.ts";
 import type { State } from "./state.ts";
@@ -126,9 +126,12 @@ export class Exchange {
   // ---- sending ----
 
   private async serve(t: Transfer) {
-    const { files } = forProject(this.o.config(), t.project);
+    const config = this.o.config();
+    const { files } = forProject(config, t.project);
     const path = locate(t.path, files);
     const receiver = t.receiver!;
+    const trust = trustIn(config, receiver);
+    if (trust === "never") return this.refuse(t, "The owner does not share files with you.");
     let found;
     try {
       found = await readForSending(path, files);
@@ -140,6 +143,7 @@ export class Exchange {
     }
     const { verdict, data, real } = found;
     if (verdict.decision === "never") return this.refuse(t, "The owner does not share this file.");
+    if (verdict.decision === "send" && trust === "ask") Object.assign(verdict, { decision: "ask", reason: `you want to be asked about everything from ${receiver}` });
     if (verdict.decision === "ask" && !this.o.state.isFileOk(receiver, real, sha256(data))) {
       const thread = { id: `file:${t.id}`, from: receiver, project: t.project, text: t.reason || `the file ${t.path}` };
       if (!this.o.state.approvalFor(thread.id, "file")) {

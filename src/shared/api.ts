@@ -15,8 +15,10 @@ export const LoginBody = z.strictObject({ code: z.string().min(1).max(200), devi
 
 export const SendBody = z.strictObject({
   to: name,
-  kind: z.enum(["question", "note"]),
+  kind: z.enum(["question", "request", "note"]),
   text,
+  /** Runs one of the receiver's named actions. No agent is involved. */
+  action: z.strictObject({ name, params: z.record(z.string().max(100), z.string().max(200)).default({}) }).optional(),
   repo: name.optional(),
   /** The thread being handled when this one is opened. Shares its message budget. */
   parent: z.string().max(100).optional(),
@@ -51,6 +53,14 @@ export const SharedNamesBody = z.strictObject({
   files: z.array(z.strictObject({ path, size: z.number().int().min(0), changed: z.number().int(), ask: z.boolean() })).max(5000),
 });
 
+export const ProfileBody = z.strictObject({
+  helps: z.array(z.string().trim().min(1).max(200)).max(50),
+  actions: z.array(z.strictObject({
+    name, description: z.string().max(500), parameters: z.record(z.string().max(100), z.string().max(500)),
+  })).max(100),
+});
+
+export type Profile = z.infer<typeof ProfileBody>;
 export type SendInput = z.input<typeof SendBody>;
 export type MoveInput = z.input<typeof MoveBody>;
 export type Activity = z.infer<typeof Activity>;
@@ -120,6 +130,7 @@ export interface ThreadSummary {
   status: string;
   parent: string | null;
   text: string;
+  action: { name: string; params: Record<string, string> } | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -139,6 +150,9 @@ export interface Member {
   role: "admin" | "member";
   online: boolean;
   availability: Availability;
+  /** What this person offers to help with, and actions their client runs without an agent. */
+  helps: string[];
+  actions: Profile["actions"];
 }
 
 export interface Me {

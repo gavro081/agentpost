@@ -1,11 +1,12 @@
 // The client program: listens to the hub, starts responders, applies the guard and serves the local tools.
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Availability, MoveInput, SendInput, Thread, ThreadSummary } from "../shared/api.ts";
 import type { Adapter, RunRequest } from "./adapters/adapter.ts";
-import { forProject, git, inside, loadConfig, projectOf, repoName, type Config } from "./config.ts";
+import { buildCommand, describeParameter, runAction } from "./actions.ts";
+import { forProject, git, inside, loadConfig, projectOf, repoName, trustIn, type Config } from "./config.ts";
 import { exactPatterns, judge, skipSecrets, targetOf, type ToolCall } from "./guard.ts";
 import { Exchange } from "./exchange.ts";
 import { listFolder } from "./files.ts";
@@ -14,6 +15,7 @@ import type { Notify } from "./notify.ts";
 import { answerPrompt, continuePrompt, describeReceived, describeThread, systemPrompt } from "./prompts.ts";
 import { findSecret, looksSecretPath } from "./secrets.ts";
 import type { Approval, State } from "./state.ts";
+import { closeWorkspace, openWorkspace, type Workspace } from "./workspace.ts";
 
 const CHECK_MS = 60_000;
 const RUN_LIMIT_MS = 15 * 60_000;
@@ -23,6 +25,7 @@ interface ActiveRun {
   thread: Thread;
   folder: string;
   project: string;
+  workspace?: Workspace;
   /** Used to prove that the guard works. */
   test?: { asked: boolean };
 }
@@ -123,10 +126,24 @@ export class Daemon {
       // A paused run belongs to a thread that may have been closed meanwhile.
       for (const a of this.o.state.pending()) if (isThread(a)) await this.check(a.thread);
       await this.files.checkAll();
+      for (const p of me.projects) await this.publishProfile(p.name);
       await this.files.publish(me.projects.map((p) => p.name));
     } catch (e) {
       if (!this.stopping.signal.aborted) this.o.log(`check: ${(e as Error).message}`);
     }
+  }
+
+  private async publishProfile(project: string) {
+    const { helps, actions } = forProject(this.o.config(), project);
+    const profile = {
+      helps, actions: Object.entries(actions).map(([name, a]) => ({
+        name, description: a.description, parameters: Object.fromEntries(Object.entries(a.parameters).map(([k, v]) => [k, describeParameter(v)])),
+      })),
+    };
+    const [key, text] = [`profile:${project}:${this.o.hub.signIn}`, JSON.stringify(profile)];
+    if (this.o.state.get(key) === text) return;
+    await this.o.hub.setProfile(project, profile);
+    this.o.state.set(key, text);
   }
 
   private async check(id: string) {
@@ -157,6 +174,9 @@ export class Daemon {
   /** A responder that has just answered may finish by itself. */
   private forget(id: string, cancel = true) {
     if (cancel) this.busy.get(id)?.abort();
+    const folder = this.o.state.session(id)?.folder;
+    // Closed by a person while it was paused. A run that is still busy cleans up by itself.
+    if (folder && !this.busy.has(id)) closeWorkspace(folder, id, "unfinished request");
     this.o.state.dropApprovals(id);
     this.o.state.forgetSession(id);
   }
@@ -187,6 +207,10 @@ export class Daemon {
       return;
     }
     const config = this.o.config();
+    const trust = trustIn(config, t.from);
+    if (trust === "never") return this.inFolder("", t.id, () => this.answer(t.id, "decline", `${this.o.account} does not take questions or requests from you through agentpost.`));
+    if (trust === "ask" && this.startApproval(t) !== "approved") return;
+    if (t.action) return this.inFolder("", t.id, (cancelled) => this.runAction(t, cancelled));
     const session = this.o.state.session(t.id);
     if (!session?.paused && this.capReached()) return;
     const { folders } = forProject(config, t.project);
@@ -194,21 +218,64 @@ export class Daemon {
     if (!folder)
       return this.tellOnce(key, `Question from ${t.from}`, `No folder is set for ${t.project}, so nobody can answer. Run in your checkout: agentpost add .`);
 
+    this.inFolder(folder, t.id, (cancelled) => this.respond(t.id, folder, cancelled));
+  }
+
+  /** One piece of work at a time per folder; the others queue. Without a folder it starts right away. */
+  private inFolder(folder: string, thread: string, work: (cancelled: AbortSignal) => Promise<unknown>) {
     const cancel = new AbortController();
-    this.busy.set(t.id, cancel);
-    // One responder per folder at a time; the others queue.
-    const previous = this.folderQueue.get(folder) ?? Promise.resolve();
-    const next = previous.then(() => this.respond(t.id, folder, cancel.signal)).catch((e) => {
-        this.retryAt.set(t.id, this.o.now() + 30_000);
+    this.busy.set(thread, cancel);
+    const queue = folder || `action:${thread}`;
+    const previous = this.folderQueue.get(queue) ?? Promise.resolve();
+    const next = previous.then(() => work(cancel.signal)).then(() => {}, (e) => {
+        this.retryAt.set(thread, this.o.now() + 30_000);
         this.o.log(`responder: ${(e as Error).stack}`);
       })
       .finally(() => {
-        this.busy.delete(t.id);
-        if (this.folderQueue.get(folder) === next) this.folderQueue.delete(folder);
+        this.busy.delete(thread);
+        if (this.folderQueue.get(queue) === next) this.folderQueue.delete(queue);
         // The state may have changed while this was running.
-        if (!this.stopping.signal.aborted) void this.check(t.id).catch(() => {});
+        if (!this.stopping.signal.aborted) void this.check(thread).catch(() => {});
       });
-    this.folderQueue.set(folder, next);
+    this.folderQueue.set(queue, next);
+  }
+
+  /** For people the owner wants to be asked about, nothing starts without an OK. */
+  private startApproval(t: Thread): "approved" | "pending" {
+    const call = `start:${t.messages.length}`;
+    const known = this.o.state.approvalFor(t.id, call);
+    if (known?.status === "approved") return "approved";
+    if (!known) {
+      this.o.state.addApproval(t, call, { tool: "start", input: { text: lastText(t) } }, `you want to be asked about everything from ${t.from}`, this.o.now());
+      const { id } = this.o.state.approvalFor(t.id, call)!;
+      this.tellOnce(`approval:${id}`, `Answer ${t.from}?`, `${lastText(t)}\nagentpost approve ${id}`);
+      void this.renew(t.id, "waiting for approval");
+    }
+    return "pending";
+  }
+
+  private async answer(id: string, move: "answer" | "decline" | "escalate", text: string, evidence?: string) {
+    if (!(await this.o.hub.claim(id))) return void this.retryAt.set(id, this.o.now() + CHECK_MS);
+    await this.o.hub.move(id, { move, text, ...(evidence && { evidence }) });
+  }
+
+  private async runAction(t: Thread, cancelled: AbortSignal) {
+    const { name, params } = t.action!;
+    const { actions, folders } = forProject(this.o.config(), t.project);
+    const action = Object.hasOwn(actions, name) ? actions[name] : undefined;
+    if (!action) return this.answer(t.id, "decline", `There is no action "${name}". Available: ${Object.keys(actions).join(", ") || "none"}.`);
+    let command: string[];
+    try {
+      command = buildCommand(action, params);
+    } catch (e) {
+      return this.answer(t.id, "decline", (e as Error).message);
+    }
+    if (!(await this.o.hub.claim(t.id))) return void this.retryAt.set(t.id, this.o.now() + CHECK_MS);
+    await this.renew(t.id, "working");
+    this.o.log(`action ${name} for ${t.from}: ${command.join(" ")}`);
+    const { ok, output } = await runAction(command, folders[0] ?? homedir(), action.seconds, AbortSignal.any([cancelled, this.stopping.signal]));
+    if (cancelled.aborted || this.stopping.signal.aborted) return;
+    await this.o.hub.move(t.id, { move: "answer", text: output, evidence: `${ok ? "Ran" : "Failed"}: ${command.join(" ")}` });
   }
 
   private capReached(): boolean {
@@ -241,7 +308,8 @@ export class Daemon {
 
     const run = randomUUID();
     const signal = AbortSignal.any([cancelled, AbortSignal.timeout(RUN_LIMIT_MS)]);
-    this.runs.set(run, { thread: t, folder, project: t.project });
+    const workspace = t.kind === "request" ? openWorkspace(folder, id) : undefined;
+    this.runs.set(run, { thread: t, folder, project: t.project, ...(workspace && { workspace }) });
     await this.renew(id, "working");
     const keepClaim = setInterval(() => void this.renew(id, "working"), CHECK_MS);
     const started = this.o.now();
@@ -251,7 +319,8 @@ export class Daemon {
     const result = await this.o.adapter
       .run({
         run, folder, signal, model: responder.model, turns: responder.turns_per_run,
-        system: systemPrompt(this.o.account, responder.instructions),
+        system: systemPrompt(this.o.account, responder.instructions, workspace),
+        ...(workspace && { workspace: workspace.path }),
         ...(responder.mcp_config && { mcpConfig: resolve(responder.mcp_config) }),
         ...(session && { session: session.session }),
         ...(!afterApproval && {
@@ -264,7 +333,7 @@ export class Daemon {
       });
     this.o.state.endRun(record, result.outcome, (this.o.now() - started) / 1000, result.usage);
     this.o.log(`responder for ${short(id)}: ${result.outcome}${result.outcome === "error" ? ` (${result.detail.slice(0, 300)})` : ""}`);
-    if (cancelled.aborted) return;
+    if (cancelled.aborted) return this.finishWorkspace(t, folder);
     // After a limit the same turn is tried again later, so it does not count as handled.
     if (result.session && result.outcome !== "limit") this.o.state.saveSession(id, result.session, folder, t.messages.length, result.outcome === "paused");
     // Only the call it is paused at can be approved. Others are made again, as new calls.
@@ -281,6 +350,7 @@ export class Daemon {
       return this.tellOnce(`limit:${result.retryAt}`, "Your agent's usage limit is reached", "Questions from teammates wait until it resets.");
     }
     const after = await this.o.hub.thread(id);
+    if (after.state.status === "closed") this.finishWorkspace(t, folder);
     const unanswered = after.state.status === "open" && after.messages.length === t.messages.length;
     // A responder that ends without answering must not start again and again.
     if (unanswered)
@@ -288,6 +358,12 @@ export class Daemon {
         move: "escalate",
         text: `The responder ended without an answer. ${result.outcome === "error" ? "It failed; the owner can see why in the log." : ""}`.trim(),
       });
+  }
+
+  private finishWorkspace(t: Thread, folder: string) {
+    if (t.kind !== "request") return;
+    const branch = closeWorkspace(folder, t.id, t.text);
+    if (branch) this.tellOnce(`branch:${t.id}`, `Changes for ${t.from}`, `On the local branch ${branch} in ${folder}. Look at them before you push.`);
   }
 
   private renew = async (id: string, activity: "idle" | "working" | "waiting for approval") => {
@@ -363,10 +439,14 @@ export class Daemon {
       return { decision: "deny", reason: known.status === "expired" ? "The owner did not answer in time." : "The owner refused this action." };
     }
     const lists = forProject(this.o.config(), project);
+    // Whoever needs an OK for everything does not benefit from what is allowed for others.
+    const allowed = trustIn(this.o.config(), thread.from) === "normal" ? [...lists.allow, ...this.o.state.always(project)] : [];
     const attached = await this.attachments(p, active);
     if (attached.problem) return { decision: "deny", reason: attached.problem };
     const readable = thread.messages.flatMap((m) => m.files ?? []).flatMap((f) => f.local ?? []);
-    const verdict = attached.ask ?? judge(p, { folder, readable, allow: [...lists.allow, ...this.o.state.always(project)], ask: lists.ask });
+    const verdict = attached.ask ?? judge(p, {
+      folder, readable, allow: allowed, ask: lists.ask, ...(active.workspace && { workspace: active.workspace.path }),
+    });
     if (verdict.decision === "redirect") return { decision: "deny", reason: verdict.reason };
     if (verdict.decision === "allow") return verdict;
     if (!known) this.o.state.addApproval(thread, p.call, p, verdict.reason, this.o.now());
@@ -399,6 +479,10 @@ export class Daemon {
 
   /** What follows from a decision, apart from continuing a paused responder. */
   private async carryOut(a: Approval, approved: boolean, reason: string) {
+    if (a.tool === "start") {
+      if (!approved) await this.answer(a.thread, "decline", reason.includes("in time") ? reason : `${this.o.account} declined this.`);
+      return;
+    }
     if (a.tool === "get_file") return this.files.decided(a.thread.slice("file:".length), String(a.input.path), approved, reason);
     if (!approved) return;
     if (a.tool === "attach") return this.files.approveFile(String(a.input.to), String(a.input.path));
@@ -517,7 +601,7 @@ export class Daemon {
     return { project, folders: files.folders, files: list, given: this.o.state.givenSince(0).filter((g) => g.project === project).slice(0, 20) };
   }
 
-  private async send(p: { cwd: string; run?: string; to: string; kind: "question" | "note"; text: string; files?: string[]; force?: boolean; by?: "agent" | "human"; wait?: number }) {
+  private async send(p: { cwd: string; run?: string; to: string; kind: "question" | "request" | "note"; text: string; files?: string[]; action?: SendInput["action"]; force?: boolean; by?: "agent" | "human"; wait?: number }) {
     this.refuseSecrets(p.text);
     // A thread opened by a responder is always linked to the one it is handling, whatever the agent says.
     const active = p.run ? this.runs.get(p.run) : undefined;
@@ -526,7 +610,7 @@ export class Daemon {
     const files = await this.attach(p.files, active?.folder ?? p.cwd, project, p.to, active ? "agent" : (p.by ?? "agent"), active !== undefined);
     const body: SendInput = {
       to: p.to, kind: p.kind, text: p.text, files, repo: repoName(active?.folder ?? p.cwd), by: active ? "agent" : (p.by ?? "agent"),
-      ...(p.force && { force: true }), ...(active && { parent: active.thread.id }),
+      ...(p.force && { force: true }), ...(p.action && { action: p.action }), ...(active && { parent: active.thread.id }),
     };
     const { thread, duplicate } = await this.o.hub.send(project, body);
     if (thread.side === "sender") this.o.state.markSent(thread.id, active?.folder ?? resolve(p.cwd));
@@ -632,6 +716,7 @@ export class Daemon {
     const a = this.o.state.approval(p.id);
     if (!a) throw new Error(`There is no approval ${p.id}.`);
     if (a.status !== "pending") throw new Error(`Approval ${p.id} was already ${a.status}.`);
+    if (p.always && a.tool === "start") throw new Error("To stop being asked about this person, change `trust` in config.toml.");
     if (p.always && (!isThread(a) || filesIn(a).length)) throw new Error("To always send a file without asking, add its exact name to `share` in config.toml.");
     const patterns = p.approve && p.always ? (typeof p.always === "string" ? [p.always] : exactPatterns(a, this.folderOf(a.thread) ?? "/")) : [];
     if (!patterns) throw new Error("This command cannot be allowed for good, because it contains shell syntax. Approve it once instead.");
@@ -652,4 +737,4 @@ const filesIn = (c: ToolCall): string[] =>
 const lastText = (t: Thread) => t.messages.at(-1)?.text ?? t.text;
 export const short = (id: string) => id.slice(0, 8);
 export const describeCall = (c: ToolCall) =>
-  c.tool === "Bash" ? String(c.input.command) : c.tool === "get_file" || c.tool === "attach" ? `send the file ${String(c.input.path)}` : c.tool === "Read" ? `Read ${String(c.input.file_path)}` : `${c.tool} ${JSON.stringify(c.input)}`;
+  c.tool === "Bash" ? String(c.input.command) : c.tool === "start" ? "let your agent look into it" : c.tool === "get_file" || c.tool === "attach" ? `send the file ${String(c.input.path)}` : c.tool === "Read" ? `Read ${String(c.input.file_path)}` : `${c.tool} ${JSON.stringify(c.input)}`;

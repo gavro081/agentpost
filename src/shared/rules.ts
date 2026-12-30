@@ -7,6 +7,8 @@ export const LIMITS = {
   clarifies: 2,
   /** New threads one person's agents may open with the same teammate, so the limits above cannot be avoided. */
   threadsPerHour: 10,
+  /** Named actions cost no tokens, but still run on someone's machine. */
+  actionsPerHour: 60,
   /** How long a thread may wait on an agent, and on a person. */
   agentWaitMs: 24 * 60 * 60 * 1000,
   humanWaitMs: 72 * 60 * 60 * 1000,

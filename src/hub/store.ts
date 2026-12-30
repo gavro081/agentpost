@@ -57,8 +57,16 @@ CREATE TABLE shared_names (
 );
 `;
 
+const PROFILES = `
+ALTER TABLE threads ADD COLUMN action TEXT;
+CREATE TABLE profiles (
+  project INTEGER NOT NULL REFERENCES projects, account INTEGER NOT NULL REFERENCES accounts, profile TEXT NOT NULL,
+  PRIMARY KEY (project, account)
+);
+`;
+
 /** Each entry moves the database one version forward. Never edit an entry that has been released. */
-const MIGRATIONS = [SCHEMA, FILES];
+const MIGRATIONS = [SCHEMA, FILES, PROFILES];
 
 export type Row = Record<string, any>;
 

@@ -22,13 +22,15 @@ export async function serveMcp() {
 
   server.registerTool("send", {
     description:
-      "Message a teammate's agent. kind=question asks something and waits for the answer; kind=note passes on something useful, with no reply. " +
+      "Message a teammate's agent. kind=question asks something and waits for the answer; kind=request asks them to do something, which may need their approval; kind=note passes on something useful, with no reply. " +
       "Use it for what only they can know, access or decide, not for what you can find yourself. " +
       "Give all the context in one message: they do not see your conversation. Never include secret values.",
     inputSchema: {
-      to: z.string().describe("Teammate's name. `inbox` lists them."),
-      kind: z.enum(["question", "note"]),
+      to: z.string().describe("Teammate's name, or something they offer to help with, such as 'staging infra'. `inbox` lists both."),
+      kind: z.enum(["question", "request", "note"]),
       text: z.string(),
+      action: z.object({ name: z.string(), params: z.record(z.string(), z.string()).optional() }).optional()
+        .describe("With kind=request: run one of the teammate's named actions, listed by `inbox`. Fast, and needs no approval."),
       files,
       force: z.boolean().optional().describe("Ask again although the same question was already asked, for example because the old answer may be out of date."),
     },
@@ -96,7 +98,11 @@ export async function serveMcp() {
       const i = await call<{ account: string; project: string; members: Member[]; news: Thread[]; open: ThreadSummary[]; files: string[] }>("inbox");
       return reply([
         `You are the agent of ${i.account} in project ${i.project}.`,
-        `Teammates: ${i.members.filter((m) => m.name !== i.account).map((m) => `${m.name} (${m.online ? "online" : "offline"})`).join(", ") || "nobody yet"}`,
+        "Teammates:",
+        ...i.members.filter((m) => m.name !== i.account).flatMap((m) => [
+          `- ${m.name} (${m.online ? "online" : "offline"})${m.helps.length ? `, can help with: ${m.helps.join(", ")}` : ""}`,
+          ...m.actions.map((a) => `    action ${a.name}(${Object.entries(a.parameters).map(([k, v]) => `${k}: ${v}`).join("; ")}) ${a.description}`),
+        ]),
         ...i.news.map(describeThread), ...i.files,
         i.open.length ? "Open threads:" : "No open threads.",
         ...i.open.map((t) => `- ${t.id.slice(0, 8)} ${t.from} → ${t.to}: ${t.text.slice(0, 120)} [${t.status}]`),

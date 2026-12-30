@@ -35,7 +35,24 @@ const Files = z.strictObject({
   ask: z.array(z.string()).default([]),
   never: z.array(z.string()).default([]),
 });
+/** A command the owner allows teammates to run as it is. Values come from a list, or must match an expression. */
+const Action = z.strictObject({
+  description: z.string().default(""),
+  command: z.array(z.string()).min(1),
+  parameters: z.record(z.string().regex(/^\w+$/), z.union([z.array(z.string()).min(1), z.string()])).default({}),
+  seconds: z.number().positive().max(600).default(60),
+}).superRefine((a, ctx) => {
+  const used = new Set(a.command.flatMap((w) => [...w.matchAll(/\{(\w+)\}/g)].map((m) => m[1]!)));
+  for (const u of used) if (!Object.hasOwn(a.parameters, u)) ctx.addIssue(`{${u}} is not listed in parameters`);
+  if (/\{\w+\}/.test(a.command[0]!)) ctx.addIssue("the program itself cannot be a parameter");
+  for (const [k, v] of Object.entries(a.parameters))
+    if (typeof v === "string") try { new RegExp(v); } catch { ctx.addIssue(`parameter ${k} is not a valid expression`); }
+});
+export type Action = z.output<typeof Action>;
+const Trust = z.enum(["normal", "ask", "never"]);
 const ProjectConfig = z.strictObject({
+  can_help_with: z.array(z.string()).default([]),
+  actions: z.record(z.string().regex(/^[\w.-]+$/), Action).default({}),
   folders: z.array(z.string()).default([]),
   files: Files.prefault({}),
   responder: Responder.partial().optional(),
@@ -48,6 +65,8 @@ export const Config = z.strictObject({
   notifications: z.boolean().default(true),
   responder: Responder.prefault({}),
   approvals: Approvals.prefault({}),
+  /** ask: nothing starts for this person without your OK. never: always declined. */
+  trust: z.record(z.string(), Trust).default({}),
   projects: z.record(z.string(), ProjectConfig).default({}),
 });
 export type Config = z.output<typeof Config>;
@@ -71,6 +90,8 @@ export function forProject(config: Config, project: string) {
   const folders = (p?.folders ?? []).map(expand);
   return {
     folders,
+    helps: p?.can_help_with ?? [],
+    actions: p?.actions ?? {},
     files: { share: [], ask: [], never: [], ...p?.files, folders },
     responder: { ...config.responder, ...p?.responder } as ResponderConfig,
     // Lists add up: a project can add rules but not lose the personal "ask" ones.
@@ -78,6 +99,9 @@ export function forProject(config: Config, project: string) {
     ask: [...config.approvals.ask, ...(p?.approvals?.ask ?? [])],
   };
 }
+
+export const trustIn = (config: Config, person: string) =>
+  Object.entries(config.trust).find(([name]) => name.toLowerCase() === person.toLowerCase())?.[1] ?? "normal";
 
 const expand = (p: string) => resolve(p.replace(/^~(?=$|\/)/, homedir()));
 

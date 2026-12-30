@@ -14,6 +14,8 @@ export interface GuardRules {
   folder: string;
   /** Files outside it that belong to the task, such as attachments. */
   readable?: readonly string[];
+  /** A separate worktree, in which files may be changed. */
+  workspace?: string;
   allow: readonly string[];
   ask: readonly string[];
 }
@@ -35,6 +37,7 @@ export function judge(call: ToolCall, rules: GuardRules): Verdict {
   }
   if (rules.ask.some((p) => p === tool)) return ask("on your always-ask list");
   if (tool === "Read" || tool === "Grep" || tool === "Glob") return judgeRead(tool, input, rules);
+  if (tool === "Edit" || tool === "Write") return judgeWrite(tool, input, rules);
   if (tool.startsWith("mcp__") && rules.allow.includes(tool)) return allow("on your list");
   return ask("not on your list");
 }
@@ -44,7 +47,7 @@ function judgeRead(tool: string, input: Record<string, unknown>, rules: GuardRul
   const target = targetOf(input[key], rules.folder);
   if (tool === "Read" && rules.readable?.some((f) => realPath(f) === target)) return allow("attached to this thread", { ...input, [key]: target });
   if (looksSecretPath(target)) return ask("this file looks like it contains secrets");
-  if (!inside(realPath(rules.folder), target)) return ask("outside the project folder");
+  if (![rules.folder, rules.workspace].some((f) => f && inside(realPath(f), target))) return ask("outside the project folder");
   if (tool === "Glob") {
     const pattern = String(input.pattern ?? "").trim();
     if (/^[/~]/.test(pattern) || pattern.split("/").includes("..")) return ask("outside the project folder");
@@ -52,6 +55,15 @@ function judgeRead(tool: string, input: Record<string, unknown>, rules: GuardRul
   // What was checked is what runs: the tool gets the resolved path.
   const checked = input[key] === undefined ? input : { ...input, [key]: target };
   return allow("project file", tool === "Grep" ? skipSecrets(checked) : checked);
+}
+
+function judgeWrite(tool: string, input: Record<string, unknown>, rules: GuardRules): Verdict {
+  const target = targetOf(input.file_path, rules.folder);
+  if (!rules.workspace || !inside(realPath(rules.workspace), target)) return ask("changes a file outside the separate worktree");
+  // `.git` decides which repository git works on and what it runs.
+  if (target.split("/").some((p) => p.toLowerCase() === ".git")) return ask("changes git's own files");
+  if (looksSecretPath(target)) return ask("this file looks like it contains secrets");
+  return allow(`${tool} in the separate worktree`, { ...input, file_path: target });
 }
 
 /** The exclusions come last, so they win over the agent's own glob. */
