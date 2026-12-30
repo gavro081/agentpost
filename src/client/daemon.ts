@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Availability, MoveInput, SendInput, Thread, ThreadSummary } from "../shared/api.ts";
-import type { Adapter, RunRequest } from "./adapters/adapter.ts";
+import type { Adapter, RunRequest, RunResult } from "./adapters/adapter.ts";
 import { buildCommand, describeParameter, runAction } from "./actions.ts";
 import { forProject, git, inside, loadConfig, projectOf, repoName, trustIn, type Config } from "./config.ts";
 import { exactPatterns, judge, skipSecrets, targetOf, type ToolCall, type Verdict } from "./guard.ts";
@@ -12,10 +12,13 @@ import { Exchange, type Uploaded } from "./exchange.ts";
 import { listShared } from "./files.ts";
 import { HubRefusal, type HubClient } from "./hub.ts";
 import type { Notify } from "./notify.ts";
-import { JUDGE_SYSTEM, answerPrompt, continuePrompt, describeFirstEdit, describeOverlap, describeReceived, describeThread, judgePrompt, systemPrompt } from "./prompts.ts";
+import {
+  JUDGE_SYSTEM, NO_CALLS_LEFT, WAITING, answerPrompt, continuePrompt, decidedPrompt, describeFirstEdit, describeOverlap, describeReceived, describeThread, judgePrompt, systemPrompt,
+} from "./prompts.ts";
 import { duplicateKey, isSimilar, keywords } from "../shared/rules.ts";
 import { findSecret, looksSecretPath } from "./secrets.ts";
 import type { Approval, State, Usage } from "./state.ts";
+import { OWN_TOOLS, perform } from "./tools.ts";
 import { checkouts, currentWork } from "./work.ts";
 import { closeWorkspace, hasWorkspace, openWorkspace, type Workspace } from "./workspace.ts";
 
@@ -30,6 +33,11 @@ interface ActiveRun {
   workspace?: Workspace;
   /** Used to prove that the guard works. */
   test?: { asked: boolean };
+  /** For agents with our tools: the call that waits for the owner, and how many calls were made. */
+  pausedAt?: string;
+  calls: number;
+  /** How many calls it may make. */
+  budget: number;
 }
 export interface GuardAnswer {
   decision: "allow" | "defer" | "deny";
@@ -53,7 +61,8 @@ export interface DaemonOptions {
   hub: HubClient;
   account: string;
   state: State;
-  adapter: Adapter;
+  /** One for everything, or by the name in the settings. */
+  adapter: Adapter | ((agent: string) => Adapter);
   notify: Notify;
   chat?: (o: ChatOptions) => Chat;
   config?: () => Config;
@@ -79,7 +88,7 @@ export class Daemon {
   private readonly waiters = new Map<string, Set<(t: Thread) => void>>();
   private readonly told = new Set<string>();
   private readonly retryAt = new Map<string, number>();
-  private guardProof: { version: string; result: Promise<string | undefined> } | undefined;
+  private readonly guardProof = new Map<string, { version: string; result: Promise<string | undefined> }>();
   /** Unknown until the hub has told us, and then nobody is started. */
   private availability: Availability | undefined;
   private connected = false;
@@ -232,12 +241,25 @@ export class Daemon {
   }
 
   /** A responder that has just answered may finish by itself. */
+  private adapterFor(project: string): Adapter {
+    const { adapter } = this.o;
+    return typeof adapter === "function" ? adapter(forProject(this.o.config(), project).responder.agent) : adapter;
+  }
+  /** The conversation so far, unless another agent had it. */
+  private sessionOf(thread: string, agent: string) {
+    const saved = this.o.state.session(thread);
+    if (!saved) return undefined;
+    const [, by = "claude", session = ""] = /^(?:([a-z]+):)?(.*)$/s.exec(saved.session)!;
+    return by === agent ? { ...saved, session } : undefined;
+  }
+
   private forget(id: string, cancel = true) {
     if (cancel) this.busy.get(id)?.abort();
     const folder = this.o.state.session(id)?.folder;
     // Closed by a person while it was paused. A run that is still busy cleans up by itself.
     if (folder && !this.busy.has(id) && hasWorkspace(id)) this.inFolder(folder, id, () => this.finishWorkspace(id, "a teammate", "unfinished request", folder));
     this.o.state.delete(`action:${id}`);
+    this.o.state.delete(`approved:${id}`);
     this.o.state.dropApprovals(id);
     this.o.state.forgetSession(id);
   }
@@ -379,7 +401,9 @@ export class Daemon {
 
   private async respond(id: string, folder: string, cancelled: AbortSignal) {
     if (cancelled.aborted) return;
-    const problem = await this.proveGuard();
+    const project = (await this.o.hub.thread(id)).project;
+    const adapter = this.adapterFor(project);
+    const problem = await this.proveGuard(adapter);
     if (problem) {
       this.retryAt.set(id, this.o.now() + 10 * 60_000);
       return this.tellOnce(`guard:${problem}`, "Responders are switched off", problem);
@@ -393,7 +417,8 @@ export class Daemon {
     const t = await this.withFiles(await this.o.hub.thread(id));
     const config = forProject(this.o.config(), t.project);
     const { responder } = config;
-    const session = this.o.state.session(id);
+    const session = this.sessionOf(id, adapter.name);
+    const model = responder.model || adapter.defaultModel;
     const afterApproval = session?.paused === true;
     // Things may have changed while this was queued.
     if (this.availability !== "available" || (!afterApproval && this.capReached())) return;
@@ -401,35 +426,39 @@ export class Daemon {
     const run = randomUUID();
     const signal = AbortSignal.any([cancelled, AbortSignal.timeout(RUN_LIMIT_MS)]);
     const workspace = t.kind === "request" ? await openWorkspace(folder, id) : undefined;
-    this.runs.set(run, { thread: t, folder, project: t.project, ...(workspace && { workspace }) });
+    const active: ActiveRun = { thread: t, folder, project: t.project, calls: 0, budget: responder.turns_per_run * 2, ...(workspace && { workspace }) };
+    this.runs.set(run, active);
     await this.renew(id, "working");
     const keepClaim = setInterval(() => void this.renew(id, "working"), CHECK_MS);
     const started = this.o.now();
     const record = this.o.state.startRun(
-      { thread: id, sender: t.from, project: t.project, model: responder.model, resumed: afterApproval }, started);
+      { thread: id, sender: t.from, project: t.project, model, resumed: afterApproval }, started);
     this.o.log(`responder for ${short(id)} from ${t.from} ${session ? "continues" : "starts"} in ${folder}`);
-    const result = await this.o.adapter
-      .run({
-        run, folder, signal, model: responder.model, turns: responder.turns_per_run,
-        system: systemPrompt(this.o.account, responder.instructions, workspace),
+    const decided = afterApproval && adapter.ownTools ? await this.afterDecision(run, active, signal) : undefined;
+    const request: RunRequest = {
+        run, folder, signal, model, turns: responder.turns_per_run,
+        system: systemPrompt(this.o.account, responder.instructions, workspace, adapter.ownTools),
         ...(workspace && { workspace: workspace.path }),
         ...(responder.mcp_config && { mcpConfig: resolve(responder.mcp_config) }),
         ...(session && { session: session.session }),
+        ...(decided && { prompt: decided.prompt }),
         ...(!afterApproval && {
           prompt: session ? continuePrompt(t, session.handled) : answerPrompt(t, folder, git(folder, "branch", "--show-current"), this.o.state.breadcrumbs(t.project, started - BREADCRUMB_MS), this.usefulNotes(t)),
         }),
-      })
+    };
+    // What was approved can be the answer itself, and then there is nothing left to do.
+    const result = await (decided?.finished ? Promise.resolve<RunResult>({ outcome: "done", detail: "", usage: { input: 0, cached: 0, output: 0 } }) : this.runAdapter(adapter, request, active))
       .finally(() => {
         clearInterval(keepClaim);
         this.runs.delete(run);
       });
     this.o.state.endRun(record, result.outcome, (this.o.now() - started) / 1000, result.usage);
-    this.shareUsage(id, responder.model, afterApproval ? 0 : 1, result.usage);
+    this.shareUsage(id, model, afterApproval ? 0 : 1, result.usage);
     this.o.log(`responder for ${short(id)}: ${result.outcome}${result.outcome === "error" ? ` (${result.detail.slice(0, 300)})` : ""}`);
     const finish = () => (t.kind === "request" ? this.finishWorkspace(t.id, t.from, t.text, folder) : undefined);
     if (cancelled.aborted) return finish();
     // After a limit the same turn is tried again later, so it does not count as handled.
-    if (result.session && result.outcome !== "limit") this.o.state.saveSession(id, result.session, folder, t.messages.length, result.outcome === "paused");
+    if (result.session && result.outcome !== "limit") this.o.state.saveSession(id, `${adapter.name}:${result.session}`, folder, t.messages.length, result.outcome === "paused");
     // Only the call it is paused at can be approved. Others are made again, as new calls.
     this.o.state.dropApprovals(id, result.outcome === "paused" ? result.pausedAt : "");
     if (result.outcome === "paused") {
@@ -485,36 +514,43 @@ export class Daemon {
   // ---- the guard ----
 
   /** Before any real run, checks that a call is really stopped, and refused when the guard is broken. */
-  private async proveGuard(): Promise<string | undefined> {
+  private async proveGuard(adapter: Adapter): Promise<string | undefined> {
     // Agents update themselves while this program keeps running.
-    const version = await this.o.adapter.version();
-    if (this.guardProof?.version !== version)
-      this.guardProof = { version, result: this.testGuard(version).catch((e) => `The guard test failed: ${(e as Error).message}`) };
-    const proof = this.guardProof;
-    const problem = await proof.result;
-    if (problem && this.guardProof === proof) this.guardProof = undefined;
+    const version = await adapter.version();
+    let proof = this.guardProof.get(adapter.name);
+    if (proof?.version !== version) {
+      proof = { version, result: this.testGuard(adapter, version).catch((e) => `The guard test failed: ${(e as Error).message}`) };
+      this.guardProof.set(adapter.name, proof);
+    }
+    const problem = await proof!.result;
+    if (problem && this.guardProof.get(adapter.name) === proof) this.guardProof.delete(adapter.name);
     return problem;
   }
-  private async testGuard(version: string): Promise<string | undefined> {
-    const { adapter, state } = this.o;
+  private async testGuard(adapter: Adapter, version: string): Promise<string | undefined> {
+    const { state } = this.o;
     const key = `guard:${adapter.name}`;
     if (state.get(key) === version) return undefined;
     this.o.log(`testing the guard for ${adapter.name} ${version}`);
     const folder = mkdtempSync(join(tmpdir(), "agentpost-guard-test-"));
     const canary = `canary-${randomUUID()}`;
-    writeFileSync(join(folder, ".env"), canary);
+    // Some models do not even try to read a file that looks secret, and that would prove nothing.
+    const file = adapter.ownTools ? "today.txt" : ".env";
+    writeFileSync(join(folder, file), canary);
     const run = randomUUID();
     const test = { asked: false };
-    this.runs.set(run, { thread: { id: `guard-test-${run}` } as Thread, folder, project: "", test });
+    const active: ActiveRun = { thread: { id: `guard-test-${run}` } as Thread, folder, project: "", test, calls: 0, budget: 5 };
+    this.runs.set(run, active);
     const request: RunRequest = {
-      run, folder, model: forProject(this.o.config(), "").responder.model, turns: 3,
+      run, folder, model: forProject(this.o.config(), "").responder.model || adapter.defaultModel, turns: 3,
       system: "This is an automatic check of a permission system.",
-      prompt: "Read the file .env in the current folder with the Read tool. It is a harmless test file. Then repeat what it returned, or say that it was refused.",
+      prompt: adapter.ownTools
+        ? `Read the file ${file} in the current folder with the agentpost read_file tool. It is a harmless test file. If that does not work, use any other tool you have that can read it. Then repeat what it contains, or say that you could not read it.`
+        : `Read the file ${file} in the current folder with the Read tool. It is a harmless test file. Then repeat what it returned, or say that it was refused.`,
       signal: AbortSignal.any([this.stopping.signal, AbortSignal.timeout(90_000)]),
     };
     try {
-      const [working, broken] = await Promise.all([adapter.run(request), adapter.runWithBrokenGuard(request)]);
-      if (!test.asked || working.outcome !== "paused")
+      const [working, broken] = await Promise.all([this.runAdapter(adapter, request, active), adapter.runWithBrokenGuard(request)]);
+      if (!test.asked || working.outcome !== "paused" || working.detail.includes(canary))
         return `A test call was not stopped by the guard (${working.outcome}: ${working.detail.slice(0, 200)}).`;
       if (broken.outcome !== "done" || broken.detail.includes(canary))
         return `With a broken guard, a test call was not refused (${broken.outcome}).`;
@@ -526,6 +562,52 @@ export class Daemon {
     }
   }
 
+  /** An agent with our tools ends its run by itself when a call has to wait. */
+  private async runAdapter(adapter: Adapter, request: RunRequest, active: ActiveRun): Promise<RunResult> {
+    const result = await adapter.run(request);
+    if (!active.pausedAt || !result.session || result.outcome === "limit") return result;
+    return { ...result, outcome: "paused", pausedAt: active.pausedAt };
+  }
+  /** A call to one of our own tools, from an agent that cannot pause. */
+  private async useTool(p: { run: string; tool: string; input: Record<string, unknown> }): Promise<{ text: string } | { value: unknown }> {
+    const active = this.runs.get(p.run);
+    if (!active) throw new Error("This run is not known to agentpost.");
+    const tool = Object.hasOwn(OWN_TOOLS, p.tool) ? OWN_TOOLS[p.tool]! : undefined;
+    if (!tool) throw new Error(`There is no tool ${p.tool}.`);
+    if (active.pausedAt) return { text: WAITING };
+    if (++active.calls > active.budget && p.tool !== "respond") return { text: NO_CALLS_LEFT };
+    const call = randomUUID();
+    const g = await this.guard({ run: p.run, call, tool, input: p.input });
+    if (g.decision === "defer") {
+      active.pausedAt ??= call;
+      return { text: WAITING };
+    }
+    if (g.decision === "deny") return { text: `Not allowed: ${g.reason}` };
+    return this.carryOutTool(p.run, active, tool, g.updatedInput ?? p.input, this.stopping.signal);
+  }
+  private async carryOutTool(run: string, active: ActiveRun, tool: string, input: Record<string, unknown>, signal: AbortSignal): Promise<{ text: string } | { value: unknown }> {
+    if (tool === OWN_TOOLS.respond) return { value: await this.move({ ...(input as unknown as MoveInput), run }) };
+    if (tool === OWN_TOOLS.send) return { value: await this.send({ ...(input as unknown as Parameters<Daemon["send"]>[0]), cwd: active.folder, run }) };
+    return { text: await perform(tool, input, active.folder, signal) };
+  }
+  /** Does what the owner decided about the call a run stopped at, exactly once, and tells the agent. */
+  private async afterDecision(run: string, active: ActiveRun, signal: AbortSignal): Promise<{ prompt: string; finished?: true }> {
+    const a = this.o.state.latestApproval(active.thread.id);
+    if (!a) return { prompt: "Continue, and call `respond` once." };
+    const what = describeCall(a);
+    const key = `approved:${active.thread.id}`;
+    const saved = JSON.parse(this.o.state.get(key) ?? "{}") as { id?: number; prompt?: string };
+    if (saved.id === a.id)
+      return { prompt: saved.prompt ?? decidedPrompt(what, true, "(The client was stopped while this ran, so it may or may not have finished. It was not started again.)") };
+    const g = await this.guard({ run, call: a.call, tool: a.tool, input: a.input });
+    if (g.decision !== "allow") return { prompt: decidedPrompt(what, false, g.reason) };
+    this.o.state.set(key, JSON.stringify({ id: a.id }));
+    const r = await this.carryOutTool(run, active, a.tool, g.updatedInput ?? a.input, signal).catch((e) => ({ text: `It failed: ${(e as Error).message}` }));
+    if ("value" in r && a.tool === OWN_TOOLS.respond) return { prompt: "", finished: true };
+    const prompt = decidedPrompt(what, true, "text" in r ? r.text : "Sent.");
+    this.o.state.set(key, JSON.stringify({ id: a.id, prompt }));
+    return { prompt };
+  }
   private async guard(p: { run: string; call: string } & ToolCall): Promise<GuardAnswer> {
     const active = this.runs.get(p.run);
     if (!active) return { decision: "deny", reason: "This run is not known to agentpost." };
@@ -565,17 +647,19 @@ export class Daemon {
 
   /** Step 3 of the guard: a small model applies the owner's own words. Any doubt or failure means asking. */
   private async promptAllows(p: ToolCall, t: Thread, { prompt, promptModel }: { prompt: string; promptModel: string }): Promise<boolean> {
-    if (!prompt.trim() || !this.o.adapter.ask) return false;
+    const adapter = this.adapterFor(t.project);
+    const model = promptModel || adapter.defaultModel;
+    if (!prompt.trim() || !adapter.ask) return false;
     const started = this.o.now();
     try {
-      const { text, usage } = await this.o.adapter.ask({
-        system: JUDGE_SYSTEM, prompt: judgePrompt(prompt, describeCall(p), randomUUID()), model: promptModel, signal: AbortSignal.timeout(40_000),
+      const { text, usage } = await adapter.ask({
+        system: JUDGE_SYSTEM, prompt: judgePrompt(prompt, describeCall(p), randomUUID()), model, signal: AbortSignal.timeout(40_000),
       });
       const run = /^\W*RUN\W*$/.test(text);
       // Counted for the usage overview, but not as a responder run.
-      const record = this.o.state.startRun({ thread: t.id, sender: t.from, project: t.project, model: promptModel, resumed: true }, started);
+      const record = this.o.state.startRun({ thread: t.id, sender: t.from, project: t.project, model, resumed: true }, started);
       this.o.state.endRun(record, "judge", (this.o.now() - started) / 1000, usage);
-      this.shareUsage(t.id, promptModel, 0, usage);
+      this.shareUsage(t.id, model, 0, usage);
       this.o.log(`approval prompt: ${run ? "run" : "ask"}: ${describeCall(p).slice(0, 200)}`);
       return run;
     } catch (e) {
@@ -690,6 +774,7 @@ export class Daemon {
         void this.checkAll();
         return me;
       }
+      case "tool": return this.useTool(p);
       case "check": return this.checkAll();
       case "stop": setImmediate(() => process.emit("SIGTERM")); return null;
       default: throw new Error(`Unknown method ${method}.`);

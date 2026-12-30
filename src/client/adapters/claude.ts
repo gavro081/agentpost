@@ -81,6 +81,7 @@ function run(r: RunRequest, agentpostHome: string): Promise<RunResult> {
 
 export const claude: Adapter = {
   name: "claude",
+  defaultModel: "haiku",
   version: async () => (await promisify(execFile)("claude", ["--version"], { timeout: 15_000 })).stdout.trim(),
   run: (r) => run(r, home()),
   ask: askModel,

@@ -19,8 +19,9 @@ export function ensureHome() {
 }
 
 const Responder = z.strictObject({
-  agent: z.enum(["claude"]).default("claude"),
-  model: z.string().default("haiku"),
+  agent: z.enum(["claude", "codex"]).default("claude"),
+  /** Empty means a small, fast one of that agent. */
+  model: z.string().default(""),
   instructions: z.string().default(""),
   turns_per_run: z.number().int().min(1).max(200).default(15),
   /** An MCP config file whose servers the responder may load. Their tools still need approval. */
@@ -31,7 +32,7 @@ const Approvals = z.strictObject({
   ask: z.array(z.string()).default([]),
   /** What may run without asking, in your own words. A small model decides about anything not on a list. */
   prompt: z.string().default(""),
-  prompt_model: z.string().default("haiku"),
+  prompt_model: z.string().default(""),
 });
 const Files = z.strictObject({
   share: z.array(z.string()).default([]),

@@ -29,6 +29,10 @@ export interface RunResult {
 }
 export interface Adapter {
   name: string;
+  /** Used when the settings name no model. */
+  defaultModel: string;
+  /** The agent cannot pause at a call, so it works with the client's tools instead of its own. See tools.ts. */
+  ownTools?: boolean;
   /** Changes when the guard has to be proven again. */
   version(): Promise<string>;
   run(request: RunRequest): Promise<RunResult>;

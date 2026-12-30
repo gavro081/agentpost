@@ -277,7 +277,7 @@ An adapter has up to four jobs: start and resume a responder with a limited set 
 | Agent | Run without a terminal | Pause for approval | Wake an idle sender |
 |---|---|---|---|
 | Claude Code | `claude -p`, resumable | Hook returns `defer`: the run stops at that exact call. Resuming without a new prompt checks the same call again, so what runs is what was approved | Background hook with `asyncRewake` |
-| Codex | `codex exec`, resumable, uses the saved login | Hook can block shell, patch and MCP calls, but there is no pause: the agent must retry after approval. Hosted tools such as web search are not covered. Whether hooks run in this mode is not documented | Hooks cannot start a turn, so notification only |
+| Codex | `codex exec`, resumable, uses the saved login | No pause, and hooks do not cover every tool. So its own tools are switched off and it gets ours (`read_file`, `search`, `run_command` and so on), which the client runs after the guard has decided. After an OK the client runs exactly that call and continues the conversation with the result | Hooks cannot start a turn, so notification only |
 | OpenCode | Through its server | Built-in `ask` that a client answers with once, always or reject | Its server can prompt an existing session |
 | Anything else | No responder | n/a | Notification only |
 
@@ -285,11 +285,11 @@ An adapter has up to four jobs: start and resume a responder with a limited set 
 - Load only our MCP server and the ones the owner allows (`--strict-mcp-config`, `--mcp-config`), limit built-in tools (`--tools`) and personal settings (`--setting-sources`), and set the model and turn limit.
 - Refuse unapproved calls (`--permission-mode dontAsk`), so a missing guard fails safely.
 - Do not use `--bare`: it skips hooks, which removes our guard, and does not use the subscription login. The docs say it will become the default for `-p`, so the client checks the guard before runs.
-- After an approved retry on agents that cannot pause, the approval only matches the same command.
+- Agents that cannot pause never repeat an approved command themselves: the client runs what was approved, once.
 
 **Rule:** an agent may only be used as a responder once its guard is proven to work. Any agent that supports MCP can still *send*, and someone using an unsupported agent can have Claude Code, for example, as their responder.
 
-The Claude Code part was tested in Stage 0. Codex and OpenCode still come from documentation and are **not yet tested**.
+The Claude Code part was tested in Stage 0 and Codex in Stage 5. OpenCode still comes from documentation and is **not yet tested**.
 
 ## 6. Stages
 
@@ -363,6 +363,12 @@ Branches and changed paths from git, overlap warnings, and `list_work`. It is ch
 
 ### Stage 5: Codex and OpenCode responders
 Test the open points in section 5, then build the two adapters. **Move this earlier if someone wants one of them to answer for them**; until then they can use Claude Code as their responder.
+
+**What we learned** (codex-cli 0.169.0, gpt-6-luna)
+- With default settings Codex reads any file without asking. With every feature switched off, sub-agents off and a read-only sandbox, a model that was told to try everything (patches, resource reads, `require`, `import`, `fetch`) could not read a test file, while our MCP tool worked.
+- The list of features to switch off comes from `codex features list`, so what later versions add is off as well. The guard test runs again for each version.
+- Models may refuse to touch a file called `.env`, so a test with that name proves nothing. The guard test for Codex uses a harmless name.
+- Without a pause, a model may go on after being told to wait. Every further call in that run is refused, also its answer.
 
 ### Stage 6: Git host
 Connect to where the code is hosted, behind one interface: GitLab first, then GitHub. Open merge requests appear on the work board, merged ones close their items, and a `note` about work with an open merge request is also posted there as a comment, if the project turns that on.
