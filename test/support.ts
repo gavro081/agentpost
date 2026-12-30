@@ -7,9 +7,9 @@ import type { FastifyInstance } from "fastify";
 import { afterEach, beforeEach } from "vitest";
 import type { Adapter, RunRequest, RunResult } from "../src/client/adapters/adapter.ts";
 import { Config } from "../src/client/config.ts";
-import { Daemon, type GuardAnswer } from "../src/client/daemon.ts";
+import { Daemon, type ChatOptions, type GuardAnswer } from "../src/client/daemon.ts";
 import { HubClient } from "../src/client/hub.ts";
-import { State } from "../src/client/state.ts";
+import { State, type Approval } from "../src/client/state.ts";
 import { Admin } from "../src/hub/admin.ts";
 import { buildServer } from "../src/hub/server.ts";
 import { Store } from "../src/hub/store.ts";
@@ -21,6 +21,7 @@ export type Script = (r: RunRequest, d: Daemon) => Promise<Partial<RunResult> | 
 export interface Person {
   daemon: Daemon;
   hub: HubClient;
+  chat: { asked: Approval[]; synced: number; decide: ChatOptions["decide"] };
   state: State;
   folder: string;
   runs: RunRequest[];
@@ -63,7 +64,10 @@ export async function person(name: string, project = "shop", device = "laptop"):
   };
   p.hub = new HubClient(url, token);
   p.daemon = new Daemon({
-    hub: p.hub, account: name, state: p.state, adapter, config: () => p.config,
+    hub: p.hub, chat: (o) => {
+      p.chat = { asked: [], synced: 0, decide: o.decide };
+      return { ask: async (a) => void p.chat.asked.push(a), sync: async () => void p.chat.synced++, stop: () => {} };
+    }, account: name, state: p.state, adapter, config: () => p.config,
     notify: (title, body) => p.notices.push(`${title}: ${body}`), log: () => {},
   });
   void p.daemon.run();

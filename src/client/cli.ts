@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
+import { rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
@@ -14,6 +15,7 @@ import { callDaemon, ensureDaemon, serveLocal } from "./local.ts";
 import { serveMcp } from "./mcp.ts";
 import { desktopNotify } from "./notify.ts";
 import { describeWork } from "./prompts.ts";
+import { Slack, checkSlack, helloSlack, loadSlack, saveSlack, slackFile } from "./slack.ts";
 import { shellCommand } from "./self.ts";
 import { State, type Approval } from "./state.ts";
 
@@ -37,6 +39,7 @@ Day to day
   remember <id> | notes [--remove <n>]   answers of yours that your agent may reuse
   usage [days]                        responder runs and tokens, 30 days by default
   work                                what everyone is working on
+  slack [off]                         decide about approvals in Slack
   web                                 open the web page of your hub
   files                               what teammates can get from you, and what they got
   get <person> <path>                 get a file from a teammate
@@ -70,8 +73,10 @@ async function start() {
   loadConfig(); // report mistakes in the settings right away
   ensureHome();
   const state = new State(paths().state);
+  const slack = loadSlack();
   const daemon = new Daemon({
     hub: new HubClient(credentials.hub, credentials.token), account: credentials.account, state, adapter: claude, notify: desktopNotify,
+    ...(slack && { chat: (o) => new Slack({ ...o, settings: slack }) }),
   });
   const server = await serveLocal(daemon.handle);
   const stop = async () => {
@@ -209,6 +214,24 @@ Any other agent that supports MCP: add a server that runs
     case "work": {
       const items = await rpc<WorkItem[]>("list_work", { cwd: process.cwd() });
       return console.log(items.map((w) => clean(describeWork(w))).join("\n") || "Nothing is in progress.");
+    }
+    case "slack": {
+      if (a === "off") rmSync(slackFile(), { force: true });
+      else {
+        console.log('This needs a Slack app of your own. See "Approvals in Slack" in the README.');
+        const input = createInterface({ input: process.stdin, output: process.stdout });
+        const app_token = (await input.question("App-level token (xapp-...): ")).trim();
+        const bot_token = (await input.question("Bot token (xoxb-...): ")).trim();
+        const user = (await input.question("Your member ID (U...): ")).trim();
+        input.close();
+        const settings = checkSlack({ app_token, bot_token, user });
+        await helloSlack(settings);
+        ensureHome();
+        saveSlack(settings);
+      }
+      // It reads the settings when it starts.
+      await callDaemon("stop").catch(() => {});
+      return console.log(a === "off" ? "Approvals are no longer sent to Slack. You can delete the Slack app." : "Connected. You should have a message from agentpost in Slack.");
     }
     case "web": {
       const url = await rpc<string>("web");

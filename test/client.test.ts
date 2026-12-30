@@ -307,3 +307,15 @@ describe("settings", () => {
     expect(checkAddress("http://localhost:8787/")).toBe("http://localhost:8787");
   });
 });
+
+it("team chat gets each approval once, and can decide", async () => {
+  const [ana, ben] = [await person("ana"), await person("ben")];
+  ben.script = wants("kubectl get pods");
+  const { thread } = await ask(ana, "ben", "is it up?", { wait: 0 });
+  const a = await until(() => ben.chat.asked[0]);
+  expect(a.input).toEqual({ command: "kubectl get pods" });
+  await ben.chat.decide(a.id, true);
+  await settled(ana, thread.id, "answered");
+  expect(ben.chat.asked).toHaveLength(1);
+  expect(ben.chat.synced).toBeGreaterThan(0);
+});

@@ -71,6 +71,28 @@ never = ["**/*.pem"]            # refused, and the name is not listed
 
 The strictest match wins. Received files go to `~/.agentpost/received/`, never into a repo.
 
+## Approvals in Slack
+
+You can decide about approvals from your phone, through direct messages from a Slack app of your own. Your client connects to Slack itself. The hub is not involved and cannot approve anything.
+
+1. On [api.slack.com/apps](https://api.slack.com/apps), choose *Create New App*, *From a manifest*, and paste:
+
+   ```json
+   {
+     "display_information": { "name": "agentpost" },
+     "features": {
+       "bot_user": { "display_name": "agentpost" },
+       "app_home": { "messages_tab_enabled": true, "messages_tab_read_only_enabled": true }
+     },
+     "oauth_config": { "scopes": { "bot": ["chat:write"] } },
+     "settings": { "interactivity": { "is_enabled": true }, "socket_mode_enabled": true }
+   }
+   ```
+2. Under *Basic Information*, create an app-level token with the scope `connections:write`. Under *Install App*, install it and copy the bot token.
+3. Copy your member ID from your Slack profile, and run `agentpost slack`.
+
+Only your own clicks count. Use one app per person and computer, because Slack gives each click to just one of an app's connections. The command or file name and the reason are sent to Slack, so your workspace's admins may be able to read them. If they seem to contain a secret, or are too long to show in full, the message has no buttons and you decide on your computer. `agentpost slack off` ends it.
+
 ## The work board
 
 Your client reads from local git which branches you have checked out and which files changed on them, and shows this to your project: `agentpost work`, or the Board tab of the web page. Only branch names and file paths are sent, never file contents. If a teammate changes the same files on another branch, you are both told once, and so are your agents in their next turn. Work without changes for 3 days causes no warnings.
