@@ -1,6 +1,8 @@
 import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import { z } from "zod";
-import { ActivityBody, AvailabilityBody, LoginBody, MoveBody, SendBody } from "../shared/api.ts";
+import {
+  ActivityBody, AvailabilityBody, FileRequestBody, FileUpdateBody, LoginBody, MoveBody, SendBody, SharedNamesBody, UploadQuery,
+} from "../shared/api.ts";
 import { RuleError } from "../shared/rules.ts";
 import { Admin, HubError } from "./admin.ts";
 import { Hub, type Caller } from "./service.ts";
@@ -8,12 +10,19 @@ import type { Store } from "./store.ts";
 
 const HEARTBEAT_MS = 20_000;
 const SWEEP_MS = 60_000;
+const MAX_FILE = 25 * 1024 * 1024;
 
 declare module "fastify" {
   interface FastifyRequest {
     caller: Caller;
   }
 }
+
+const bytes = (body: unknown): Buffer => {
+  if (body === undefined || body === null) return Buffer.alloc(0);
+  if (!Buffer.isBuffer(body)) throw new HubError(400, "bad-request", "Send the file as application/octet-stream.");
+  return body;
+};
 
 export function buildServer(store: Store, now: () => number = Date.now): FastifyInstance {
   const app = Fastify({ bodyLimit: 256 * 1024, forceCloseConnections: true });
@@ -32,6 +41,8 @@ export function buildServer(store: Store, now: () => number = Date.now): Fastify
     console.error(e);
     return reply.code(500).send({ code: "internal", message: "The hub had an internal error." });
   });
+
+  app.addContentTypeParser("application/octet-stream", { parseAs: "buffer" }, (_req, body, done) => done(null, body));
 
   app.get("/health", () => ({ ok: true }));
   app.post("/login", (req) => {
@@ -64,6 +75,24 @@ export function buildServer(store: Store, now: () => number = Date.now): Fastify
     api.post("/threads/:id/claim", (req) => ({ claimed: hub.claim(req.caller, id(req)) }));
     api.put("/threads/:id/activity", (req) => {
       hub.setActivity(req.caller, id(req), ActivityBody.parse(req.body).activity);
+      return { ok: true };
+    });
+
+    api.put("/projects/:project/files", { bodyLimit: 2 * 1024 * 1024 }, (req) => {
+      hub.publishNames(req.caller, project(req), SharedNamesBody.parse(req.body));
+      return { ok: true };
+    });
+    api.get("/projects/:project/files", (req) => hub.sharedNames(req.caller, project(req)));
+    api.post("/projects/:project/files/request", (req) => hub.requestFile(req.caller, project(req), FileRequestBody.parse(req.body)));
+    api.post("/projects/:project/files/upload", { bodyLimit: MAX_FILE }, (req) =>
+      hub.upload(req.caller, project(req), UploadQuery.parse(req.query).name, bytes(req.body)));
+    api.get("/transfers", (req) => hub.openTransfers(req.caller));
+    api.get("/transfers/:id", (req) => hub.transfer(req.caller, id(req)));
+    api.patch("/transfers/:id", (req) => hub.updateFile(req.caller, id(req), FileUpdateBody.parse(req.body)));
+    api.put("/transfers/:id/content", { bodyLimit: MAX_FILE }, (req) => hub.sendFile(req.caller, id(req), bytes(req.body)));
+    api.get("/transfers/:id/content", (req, reply) => reply.type("application/octet-stream").send(hub.content(req.caller, id(req))));
+    api.post("/transfers/:id/collected", (req) => {
+      hub.collected(req.caller, id(req));
       return { ok: true };
     });
 

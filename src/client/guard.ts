@@ -12,6 +12,8 @@ export interface ToolCall {
 export interface GuardRules {
   /** The project folder the responder works in. */
   folder: string;
+  /** Files outside it that belong to the task, such as attachments. */
+  readable?: readonly string[];
   allow: readonly string[];
   ask: readonly string[];
 }
@@ -40,6 +42,7 @@ export function judge(call: ToolCall, rules: GuardRules): Verdict {
 function judgeRead(tool: string, input: Record<string, unknown>, rules: GuardRules): Verdict {
   const key = tool === "Read" ? "file_path" : "path";
   const target = targetOf(input[key], rules.folder);
+  if (tool === "Read" && rules.readable?.some((f) => realPath(f) === target)) return allow("attached to this thread", { ...input, [key]: target });
   if (looksSecretPath(target)) return ask("this file looks like it contains secrets");
   if (!inside(realPath(rules.folder), target)) return ask("outside the project folder");
   if (tool === "Glob") {

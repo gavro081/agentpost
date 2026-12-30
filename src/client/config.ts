@@ -30,8 +30,14 @@ const Approvals = z.strictObject({
   allow: z.array(z.string()).default([]),
   ask: z.array(z.string()).default([]),
 });
+const Files = z.strictObject({
+  share: z.array(z.string()).default([]),
+  ask: z.array(z.string()).default([]),
+  never: z.array(z.string()).default([]),
+});
 const ProjectConfig = z.strictObject({
   folders: z.array(z.string()).default([]),
+  files: Files.prefault({}),
   responder: Responder.partial().optional(),
   approvals: Approvals.partial().optional(),
 });
@@ -62,8 +68,10 @@ export function loadConfig(): Config {
 
 export function forProject(config: Config, project: string) {
   const p = config.projects[project];
+  const folders = (p?.folders ?? []).map(expand);
   return {
-    folders: (p?.folders ?? []).map(expand),
+    folders,
+    files: { share: [], ask: [], never: [], ...p?.files, folders },
     responder: { ...config.responder, ...p?.responder } as ResponderConfig,
     // Lists add up: a project can add rules but not lose the personal "ask" ones.
     allow: [...config.approvals.allow, ...(p?.approvals?.allow ?? [])],

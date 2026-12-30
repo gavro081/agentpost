@@ -5,6 +5,7 @@ import type { Me, Thread, ThreadSummary } from "../shared/api.ts";
 import { claude } from "./adapters/claude.ts";
 import { addFolder, ensureHome, loadConfig, loadCredentials, paths, projectOf, saveCredentials } from "./config.ts";
 import { Daemon, describeCall, short } from "./daemon.ts";
+import type { FetchResult } from "./exchange.ts";
 import { runHook } from "./hooks.ts";
 import { HubClient, checkAddress, login } from "./hub.ts";
 import { callDaemon, ensureDaemon, serveLocal } from "./local.ts";
@@ -30,6 +31,8 @@ Day to day
   available | hold | notify           let your agent answer, only collect, or only tell you
   say <id> <move> <text>              step in yourself: answer, decline, reply, drop, ...
   close <id> | reopen <id>            end or restart a conversation
+  files                               what teammates can get from you, and what they got
+  get <person> <path>                 get a file from a teammate
 
 Settings: ${paths().config}`;
 
@@ -165,6 +168,22 @@ Any other agent that supports MCP: add a server that runs
       const [move, ...words] = rest;
       const t = await rpc<Thread>("respond", { id: required(a, usage), move: required(move, usage), text: required(words.length ? words.join(" ") : undefined, usage), by: "human" });
       return console.log(`Sent. The thread is now: ${t.status}.`);
+    }
+    case "files": {
+      const f = await rpc<{ project: string; folders: string[]; files: { path: string; decision: string; reason: string }[]; given: { receiver: string; name: string; at: number }[] }>(
+        "files", { cwd: process.cwd(), ...(values.project && { project: values.project }) });
+      console.log(`${f.project}, from ${f.folders.join(", ") || "no folders (run: agentpost add)"}`);
+      for (const [decision, title] of [["send", "Sent when asked for"], ["ask", "Need your OK"], ["never", "Never sent, not listed"]] as const) {
+        const list = f.files.filter((x) => x.decision === decision);
+        if (list.length) console.log(`\n${title}:\n${list.map((x) => `  ${x.path}  (${x.reason})`).join("\n")}`);
+      }
+      if (f.given.length) console.log(`\nSent recently:\n${f.given.map((g) => `  ${new Date(g.at).toLocaleString()}  ${g.name} to ${g.receiver}`).join("\n")}`);
+      return;
+    }
+    case "get": {
+      const usage = "get <person> <path>";
+      const r = await rpc<FetchResult>("get_file", { cwd: process.cwd(), from: required(a, usage), path: required(rest[0], usage) });
+      return console.log(r.local ? `Saved at ${r.local}` : r.state === "refused" || r.state === "expired" ? `Not sent: ${r.reason || r.state}` : "It is not here yet. You get a notification when it arrives.");
     }
     case "close": case "reopen": {
       const t = await rpc<Thread>(command, { id: required(a, `${command} <id>`) });
