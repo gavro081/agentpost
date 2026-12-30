@@ -1,0 +1,171 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { FastifyInstance } from "fastify";
+import { Admin } from "../src/hub/admin.ts";
+import { buildServer } from "../src/hub/server.ts";
+import { Store } from "../src/hub/store.ts";
+import { LIMITS } from "../src/shared/rules.ts";
+
+let store: Store, app: FastifyInstance, admin: Admin, clock: number;
+const tokens: Record<string, string> = {};
+
+const call = async (who: string, method: "GET" | "POST" | "PUT", url: string, payload?: object) => {
+  const res = await app.inject({ method, url, headers: { authorization: `Bearer ${tokens[who]}` }, ...(payload && { payload }) });
+  return { status: res.statusCode, body: res.json() };
+};
+const send = (who: string, to: string, text: string, extra = {}) =>
+  call(who, "POST", "/projects/shop/threads", { to, text, kind: "question", ...extra });
+const move = (who: string, id: string, m: string, by = "agent") => call(who, "POST", `/threads/${id}/moves`, { move: m, text: m, by });
+
+beforeEach(() => {
+  clock = 1_000_000;
+  store = new Store(":memory:");
+  admin = new Admin(store, () => clock);
+  app = buildServer(store, () => clock);
+  admin.createProject("shop");
+  admin.createProject("other");
+  for (const name of ["ana", "ben", "eve", "zed"]) {
+    tokens[name] = admin.login(admin.createAccount(name), "laptop").token;
+    admin.addMember(name === "eve" || name === "zed" ? "other" : "shop", name);
+  }
+});
+afterEach(() => app.close());
+
+describe("access", () => {
+  it("an invite works once and expires", () => {
+    const code = admin.invite("ana");
+    admin.login(code, "desktop");
+    expect(() => admin.login(code, "again")).toThrow(/used or expired/);
+    const late = admin.invite("ana");
+    clock += 8 * 24 * 3600 * 1000;
+    expect(() => admin.login(late, "late")).toThrow(/expired/);
+  });
+  it("no or wrong token is refused", async () => {
+    expect((await app.inject("/me")).statusCode).toBe(401);
+    expect((await app.inject({ url: "/me", headers: { authorization: "Bearer nope" } })).statusCode).toBe(401);
+  });
+  it("a revoked device is signed out", async () => {
+    expect(admin.revoke("ana", "laptop")).toBe(1);
+    expect((await call("ana", "GET", "/me")).status).toBe(401);
+  });
+  it("someone outside the project sees and does nothing in it", async () => {
+    const id = (await send("ana", "ben", "secret plan?")).body.thread.id;
+    const attempts = await Promise.all([
+      call("eve", "GET", `/threads/${id}`),
+      call("eve", "GET", "/projects/shop/threads"),
+      call("eve", "GET", "/projects/shop/members"),
+      send("eve", "ben", "hi"),
+      move("eve", id, "answer"),
+      call("eve", "POST", `/threads/${id}/close`),
+      call("eve", "POST", `/threads/${id}/reopen`),
+      call("eve", "POST", `/threads/${id}/claim`),
+      call("eve", "PUT", `/threads/${id}/activity`, { activity: "working" }),
+      call("eve", "POST", "/projects/other/threads", { to: "zed", kind: "question", text: "x", parent: id }),
+    ]);
+    expect(attempts.map((a) => a.status)).toEqual([404, 404, 404, 404, 404, 404, 404, 404, 404, 404]);
+    expect(JSON.stringify(attempts)).not.toContain("secret plan");
+    // A thread that exists looks the same as one that does not.
+    expect(attempts[0]!.body).toEqual((await call("eve", "GET", "/threads/nope")).body);
+  });
+  it("a removed member loses access to old threads", async () => {
+    const id = (await send("ana", "ben", "q")).body.thread.id;
+    admin.removeMember("shop", "ben");
+    expect((await call("ben", "GET", `/threads/${id}`)).status).toBe(404);
+    expect((await move("ben", id, "answer")).status).toBe(404);
+  });
+  it("another member can read and close, but not answer", async () => {
+    admin.addMember("shop", "eve");
+    const id = (await send("ana", "ben", "q")).body.thread.id;
+    expect((await call("eve", "GET", `/threads/${id}`)).body.side).toBeNull();
+    expect((await move("eve", id, "answer", "human")).status).toBe(403);
+    expect((await call("eve", "POST", `/threads/${id}/close`)).body.status).toBe("closed");
+  });
+});
+
+describe("threads", () => {
+  it("ask and answer", async () => {
+    const { thread } = (await send("ana", "ben", "Which env var?")).body;
+    expect(thread).toMatchObject({ from: "ana", to: "ben", side: "sender", status: "queued, ben is offline" });
+    const done = await call("ben", "POST", `/threads/${thread.id}/moves`, { move: "answer", text: "X", evidence: "a.ts:1" });
+    expect(done.body).toMatchObject({ status: "answered", side: "receiver" });
+    expect((await call("ana", "GET", `/threads/${thread.id}`)).body.messages[1]).toMatchObject({ author: "ben", text: "X", evidence: "a.ts:1" });
+    expect((await move("ben", thread.id, "answer")).body.code).toBe("closed");
+  });
+  it("an agent told to keep chatting is stopped", async () => {
+    const id = (await send("ana", "ben", "let us chat")).body.thread.id;
+    let posted = 1;
+    const refusals: string[] = [];
+    for (let i = 0; i < 30; i++) {
+      const [who, m] = i % 2 ? ["ana", "accept"] : ["ben", "counter"];
+      const r = await move(who!, id, m!);
+      if (r.status === 200) posted++;
+      else refusals.push(r.body.code);
+    }
+    expect(posted).toBe(LIMITS.messages);
+    expect(new Set(refusals)).toEqual(new Set(["waiting-on-human"]));
+    // Opening more threads from inside this one does not help.
+    expect((await send("ben", "ana", "new topic", { parent: id })).body.code).toBe("limit");
+    expect((await call("ana", "GET", `/threads/${id}`)).body.status).toBe("limit reached, waiting for ana or ben");
+    expect((await move("ana", id, "drop", "human")).body.status).toBe("dropped");
+  });
+  it("linked threads share the budget both ways", async () => {
+    const id = (await send("ana", "ben", "q1")).body.thread.id;
+    for (let i = 0; i < LIMITS.messages - 1; i++) expect((await send("ben", "ana", `sub ${i}`, { parent: id })).status).toBe(200);
+    expect((await move("ben", id, "clarify")).body.status).toMatch(/^limit reached/);
+  });
+  it("the same question returns the first thread, unless forced", async () => {
+    const first = (await send("ana", "ben", "Which env var?")).body.thread.id;
+    expect((await send("ana", "ben", "which  ENV var")).body).toMatchObject({ duplicate: true, thread: { id: first } });
+    expect((await send("ana", "ben", "Which env var?", { force: true })).body.duplicate).toBe(false);
+  });
+  it("expires", async () => {
+    const id = (await send("ana", "ben", "q")).body.thread.id;
+    clock += LIMITS.agentWaitMs;
+    expect((await call("ana", "GET", `/threads/${id}`)).body.status).toBe("expired");
+    expect((await move("ben", id, "answer")).body.code).toBe("closed");
+  });
+  it("only one device claims a turn, until the claim runs out", async () => {
+    tokens.ben2 = admin.login(admin.invite("ben"), "desktop").token;
+    const id = (await send("ana", "ben", "q")).body.thread.id;
+    const claim = async (who: string) => (await call(who, "POST", `/threads/${id}/claim`)).body.claimed;
+    expect([await claim("ben"), await claim("ben2"), await claim("ben"), await claim("ana")]).toEqual([true, false, true, false]);
+    expect((await call("ben2", "PUT", `/threads/${id}/activity`, { activity: "working" })).status).toBe(409);
+    await call("ben", "PUT", `/threads/${id}/activity`, { activity: "working" });
+    expect((await call("ana", "GET", `/threads/${id}`)).body.status).toBe("ben's agent is working on it");
+    clock += 6 * 60 * 1000;
+    expect(await claim("ben2")).toBe(true);
+  });
+  it("bad input is refused with an explanation", async () => {
+    expect((await send("ana", "ben", "")).status).toBe(400);
+    expect((await send("ana", "ben", "x".repeat(8001))).status).toBe(400);
+    expect((await send("ana", "eve", "hi")).body.message).toContain("Members: ben");
+    expect((await send("ana", "ana", "hi")).body.code).toBe("self");
+  });
+});
+
+describe("events", () => {
+  it("catches up after the last seen event, then streams new ones", async () => {
+    const base = await app.listen({ port: 0, host: "127.0.0.1" });
+    await send("ana", "ben", "one");
+    const seen: { id: number; thread: string }[] = [];
+    const listen = async (after: number, count: number) => {
+      const stop = new AbortController();
+      const res = await fetch(`${base}/events?after=${after}`, { headers: { authorization: `Bearer ${tokens.ben}` }, signal: stop.signal });
+      const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader();
+      const from = seen.length;
+      let buffer = "";
+      while (seen.length < from + count) {
+        buffer += (await reader.read()).value ?? "";
+        const parts = buffer.split("\n\n");
+        buffer = parts.pop()!;
+        for (const p of parts) if (p.includes("data: ")) seen.push(JSON.parse(p.split("data: ")[1]!));
+        if (seen.length === from + 1 && count === 2) await send("ana", "ben", "two");
+      }
+      stop.abort();
+    };
+    await listen(0, 2);
+    expect(seen).toHaveLength(2);
+    await send("ana", "ben", "three");
+    await listen(seen[1]!.id, 1);
+    expect(new Set(seen.map((e) => e.thread)).size).toBe(3);
+  });
+});

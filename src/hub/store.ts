@@ -1,0 +1,85 @@
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+
+const SCHEMA = `
+CREATE TABLE accounts (
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  availability TEXT NOT NULL DEFAULT 'available'
+);
+CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE);
+CREATE TABLE memberships (
+  project INTEGER NOT NULL REFERENCES projects, account INTEGER NOT NULL REFERENCES accounts,
+  role TEXT NOT NULL DEFAULT 'member', PRIMARY KEY (project, account)
+);
+CREATE TABLE invites (hash TEXT PRIMARY KEY, account INTEGER NOT NULL REFERENCES accounts, expires INTEGER NOT NULL);
+CREATE TABLE devices (
+  id INTEGER PRIMARY KEY, account INTEGER NOT NULL REFERENCES accounts,
+  name TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, created INTEGER NOT NULL
+);
+CREATE TABLE budgets (id INTEGER PRIMARY KEY, messages INTEGER NOT NULL, clarifies INTEGER NOT NULL);
+CREATE TABLE threads (
+  id TEXT PRIMARY KEY, project INTEGER NOT NULL REFERENCES projects, repo TEXT, kind TEXT NOT NULL,
+  sender INTEGER NOT NULL REFERENCES accounts, receiver INTEGER NOT NULL REFERENCES accounts,
+  state TEXT NOT NULL, is_open INTEGER NOT NULL, budget INTEGER NOT NULL REFERENCES budgets,
+  parent TEXT REFERENCES threads, dup_key TEXT NOT NULL,
+  activity TEXT NOT NULL DEFAULT 'idle', claim_device INTEGER, claim_until INTEGER NOT NULL DEFAULT 0,
+  created INTEGER NOT NULL, updated INTEGER NOT NULL
+);
+CREATE INDEX threads_project ON threads (project, updated);
+CREATE INDEX threads_open ON threads (is_open);
+CREATE INDEX threads_dup ON threads (project, sender, receiver, dup_key);
+CREATE TABLE messages (
+  thread TEXT NOT NULL REFERENCES threads, seq INTEGER NOT NULL, side TEXT NOT NULL,
+  author INTEGER NOT NULL REFERENCES accounts, by TEXT NOT NULL, move TEXT NOT NULL,
+  text TEXT NOT NULL, reasoning TEXT, evidence TEXT, next TEXT, at INTEGER NOT NULL,
+  PRIMARY KEY (thread, seq)
+);
+CREATE TABLE events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, account INTEGER NOT NULL, thread TEXT NOT NULL, at INTEGER NOT NULL
+);
+CREATE INDEX events_account ON events (account, id);
+`;
+
+/** Each entry moves the database one version forward. Never edit an entry that has been released. */
+const MIGRATIONS = [SCHEMA];
+
+export type Row = Record<string, any>;
+
+export class Store {
+  readonly db: DatabaseSync;
+
+  constructor(path: string) {
+    this.db = new DatabaseSync(path);
+    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+    this.transaction(() => {
+      const version = Number(this.one("PRAGMA user_version")!.user_version);
+      if (version > MIGRATIONS.length) throw new Error("This database was made by a newer version of agentpost.");
+      MIGRATIONS.slice(version).forEach((sql) => this.db.exec(sql));
+      this.db.exec(`PRAGMA user_version = ${MIGRATIONS.length}`);
+    });
+  }
+
+  one(sql: string, ...args: SQLInputValue[]): Row | undefined {
+    return this.db.prepare(sql).get(...args);
+  }
+  all(sql: string, ...args: SQLInputValue[]): Row[] {
+    return this.db.prepare(sql).all(...args);
+  }
+  run(sql: string, ...args: SQLInputValue[]) {
+    return this.db.prepare(sql).run(...args);
+  }
+
+  transaction<T>(work: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = work();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+  close() {
+    this.db.close();
+  }
+}
