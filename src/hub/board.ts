@@ -1,7 +1,8 @@
 // The work board: who works on what, and where that overlaps.
 import type { z } from "zod";
-import type { Overlap, ReportBody, StartWorkBody, UpdateWorkBody, WorkItem } from "../shared/api.ts";
+import { FeaturesBody, type OtherRequest, type Overlap, type ReportBody, type StartWorkBody, type UpdateWorkBody, type WorkItem } from "../shared/api.ts";
 import { HubError } from "./admin.ts";
+import type { HostRequest } from "./git-host.ts";
 import type { Caller, Notify } from "./service.ts";
 import type { Row, Store } from "./store.ts";
 
@@ -18,7 +19,11 @@ export interface BoardHelpers {
   write: <T>(work: (notify: Notify) => T) => T;
 }
 
-const SELECT = `SELECT w.*, a.name AS person, p.name AS project_name FROM work w JOIN accounts a ON a.id = w.account JOIN projects p ON p.id = w.project
+/** The open merge request of a work item `w`, if the project shows them. */
+const REQUEST = `FROM requests q JOIN repos r ON r.id = q.repo JOIN projects f ON f.id = r.project
+  WHERE r.project = w.project AND r.name = w.repo AND q.branch = w.branch AND q.state = 'open' AND coalesce(f.features ->> 'host', 1)`;
+const SELECT = `SELECT w.*, a.name AS person, p.name AS project_name, (SELECT q.url ${REQUEST} ORDER BY q.number DESC LIMIT 1) AS request_url
+  FROM work w JOIN accounts a ON a.id = w.account JOIN projects p ON p.id = w.project
   JOIN memberships m ON m.project = w.project AND m.account = w.account`;
 
 export class Board {
@@ -52,7 +57,9 @@ export class Board {
       // Changes that are gone were merged, dropped or are on a branch that is not checked out now.
       for (const w of this.store.all("SELECT * FROM work WHERE project = ? AND device = ?", projectId, c.device)) {
         if (seen.includes(w.id)) continue;
-        if (w.goal === null) this.remove(w.id);
+        // Work that waits for a review is often no longer checked out.
+        const open = this.store.one(`SELECT 1 FROM work w WHERE w.id = ? AND EXISTS (SELECT 1 ${REQUEST})`, w.id);
+        if (w.goal === null && (!open || w.status === "done")) this.remove(w.id);
         else this.store.run("UPDATE work SET device = NULL WHERE id = ?", w.id);
       }
       for (const id of seen) this.findOverlaps(id, notify);
@@ -61,7 +68,7 @@ export class Board {
   }
 
   /** Declares work before code exists, and shows what others have in progress in that repo. */
-  start(c: Caller, project: string, input: z.output<typeof StartWorkBody>): { item: WorkItem; others: WorkItem[] } {
+  start(c: Caller, project: string, input: z.output<typeof StartWorkBody>): { item: WorkItem; others: WorkItem[]; requests: OtherRequest[] } {
     const projectId = this.h.project(c, project);
     return this.h.write((notify) => {
       const now = this.h.now();
@@ -74,7 +81,7 @@ export class Board {
       const { id } = this.store.one("SELECT id FROM work WHERE project = ? AND account = ? AND repo = ? AND branch = ?", projectId, c.account, input.repo, input.branch)!;
       this.findOverlaps(id, notify);
       const others = this.list(c, project).filter((w) => w.repo === input.repo && w.person !== c.accountName && !w.stale);
-      return { item: this.item(id), others };
+      return { item: this.item(id), others, requests: this.requests(c, project).filter((r) => r.repo.toLowerCase() === input.repo.toLowerCase()) };
     });
   }
 
@@ -91,6 +98,52 @@ export class Board {
 
   list(c: Caller, project: string): WorkItem[] {
     return this.store.all(`${SELECT} WHERE w.project = ? AND w.status = 'active' ORDER BY w.updated DESC`, this.h.project(c, project)).map((w) => this.toItem(w));
+  }
+
+  /** Open merge requests that belong to no item, for example from someone who does not use agentpost. */
+  requests(c: Caller, project: string): OtherRequest[] {
+    return this.store.all(
+      `SELECT q.*, r.name AS repo_name FROM requests q JOIN repos r ON r.id = q.repo JOIN projects p ON p.id = r.project
+       WHERE r.project = ? AND q.state = 'open' AND q.updated > ? AND coalesce(p.features ->> 'host', 1) AND NOT EXISTS (
+         SELECT 1 FROM work w JOIN memberships m ON m.project = w.project AND m.account = w.account
+         WHERE w.project = r.project AND w.repo = r.name COLLATE NOCASE AND w.branch = q.branch AND w.status = 'active')
+       ORDER BY q.updated DESC LIMIT 200`, this.h.project(c, project), this.h.now() - GONE_MS)
+      .map((q) => ({ repo: q.repo_name, number: q.number, title: q.title, author: q.author, url: q.url, updatedAt: q.updated }));
+  }
+  usesHost(features: string): boolean {
+    const f = FeaturesBody.parse(JSON.parse(features));
+    return f.host && f.board;
+  }
+  /** What the Git host says has changed. Work whose merge request was merged is done. */
+  fromHost(repo: number, found: HostRequest[]) {
+    this.h.write(() => {
+      const r = this.store.one("SELECT * FROM repos WHERE id = ?", repo)!;
+      for (const q of found) {
+        const before = this.store.one("SELECT state FROM requests WHERE repo = ? AND number = ?", repo, q.number)?.state;
+        this.store.run(
+          `INSERT INTO requests (repo, number, title, author, url, branch, state, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT DO UPDATE SET title = excluded.title, author = excluded.author, url = excluded.url, branch = excluded.branch,
+             state = excluded.state, updated = excluded.updated`,
+          repo, q.number, q.title, q.author, q.url, q.branch, q.state, q.updatedAt);
+        // Work on that branch from after the merge is something new.
+        if (q.state === "merged" && before !== "merged" && q.branch !== null)
+          this.store.run(
+            "UPDATE work SET status = 'done', updated = max(updated, ?) WHERE project = ? AND repo = ? COLLATE NOCASE AND branch = ? AND status = 'active' AND updated <= ?",
+            q.mergedAt, r.project, r.name, q.branch, q.mergedAt);
+        // It was only still here because of its merge request.
+        if (q.state === "closed" && before === "open" && q.branch !== null)
+          for (const w of this.store.all("SELECT id FROM work WHERE project = ? AND repo = ? COLLATE NOCASE AND branch = ? AND goal IS NULL AND device IS NULL", r.project, r.name, q.branch))
+            this.remove(w.id);
+      }
+      this.store.run("UPDATE repos SET seen = max(seen, ?) WHERE id = ?", Math.max(...found.map((q) => q.updatedAt)), repo);
+    });
+  }
+  /** Lets a note about someone's work also be posted at its merge request, if it has one. */
+  addComment(thread: string, work: number) {
+    this.store.run(
+      `INSERT INTO comments (thread, repo, number, url)
+       SELECT ?, q.repo, q.number, q.url FROM work w JOIN repos r ON r.project = w.project AND r.name = w.repo JOIN requests q ON q.repo = r.id AND q.branch = w.branch
+       WHERE w.id = ? AND q.state = 'open' ORDER BY q.number DESC LIMIT 1`, thread, work);
   }
 
   /** Overlaps between the caller's active work and that of others. */
@@ -151,7 +204,7 @@ export class Board {
   private toItem(w: Row): WorkItem {
     return {
       id: w.id, person: w.person, repo: w.repo, branch: w.branch, goal: w.goal, approach: w.approach, areas: JSON.parse(w.areas),
-      paths: JSON.parse(w.paths), link: w.link, status: w.status, stale: w.updated < this.h.now() - STALE_MS, updatedAt: w.updated,
+      paths: JSON.parse(w.paths), link: w.link ?? w.request_url, status: w.status, stale: w.updated < this.h.now() - STALE_MS, updatedAt: w.updated,
       notes: this.store.all("SELECT id FROM threads WHERE work = ? ORDER BY created", w.id).map((t) => t.id as string),
     };
   }

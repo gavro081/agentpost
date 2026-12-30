@@ -74,7 +74,7 @@ describe("the hub's board", () => {
     const { item } = hub.board.start(c.ana!, "shop", { repo: "shop", branch: "a", goal: "g", areas: [] });
     expect(() => hub.board.update(c.ben!, "shop", item.id, { goal: "x" })).toThrow(/no such work item/);
     for (const f of [() => hub.board.list(c.eve!, "shop"), () => hub.board.overlaps(c.eve!, "shop"), () => report("eve", "e", ["x"])]) expect(f).toThrow();
-    hub.setFeatures(c.ana!, "shop", { files: true, board: false });
+    hub.setFeatures(c.ana!, "shop", { files: true, board: false, host: true, comments: false });
     expect(() => hub.board.list(c.ana!, "shop")).toThrow(/switched off/);
   });
   it("a removed member's work is no longer shown and causes no warning", () => {

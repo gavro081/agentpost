@@ -185,6 +185,7 @@ export function buildServer(store: Store, now: () => number = Date.now): Fastify
     web.get("/projects/:project/members", (req) => hub.members(req.caller, project(req)));
     web.get("/projects/:project/threads", (req) => hub.threads(req.caller, project(req), false));
     web.get("/projects/:project/work", (req) => hub.board.list(req.caller, project(req)));
+    web.get("/projects/:project/requests", (req) => hub.board.requests(req.caller, project(req)));
     web.get("/projects/:project/usage", (req) => hub.usage(req.caller, project(req), days.parse(req.query).days));
     web.get("/threads/:id", (req) => hub.thread(req.caller, id(req)));
     web.post("/threads/:id/moves", (req) => hub.move(req.caller, id(req), { ...MoveBody.parse(req.body), by: "human", files: [] }));

@@ -2,7 +2,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import type { Features, Member, SendResult, SharedName, Thread, ThreadSummary, WorkItem } from "../shared/api.ts";
+import type { Features, Member, OtherRequest, SendResult, SharedName, Thread, ThreadSummary, WorkItem } from "../shared/api.ts";
 import { callDaemon, ensureDaemon } from "./local.ts";
 import type { FetchResult } from "./exchange.ts";
 import { ON_ARRIVAL, ON_OVERLAP, describeSimilar, describeThread, describeWork } from "./prompts.ts";
@@ -50,7 +50,7 @@ export async function serveMcp() {
     const { thread, duplicate, waiting } = result;
     const id = thread.id.slice(0, 8);
     const before = duplicate ? "This was asked before; here is that thread. Use force=true if it may be out of date.\n" : "";
-    if (p.kind === "note") return reply(duplicate ? `Not sent again: this person already got the same note (thread ${id}).` : `Note delivered (thread ${id}).`);
+    if (p.kind === "note") return reply(duplicate ? `Not sent again: this person already got the same note (thread ${id}).` : `Note delivered (thread ${id}).${thread.comment ? ` It is also posted as a comment at ${thread.comment.url}.` : ""}`);
     if (!waiting) return reply(before + describeThread(thread));
     return reply(`${before}No answer yet (thread ${id}: ${thread.status}). Carry on with other work and tell your user. The answer appears in a later turn; do not poll for it.`);
   });
@@ -141,9 +141,10 @@ export async function serveMcp() {
       description: "Call this before you start changing code for a new task. Puts it on the team's work board and shows what teammates already have in progress in this repo.",
       inputSchema: { goal: z.string().describe("One line: what will be different when it is done"), ...describe, branch: z.string().optional().describe("If it differs from the current branch") },
     }, async (p) => {
-      const { item, others } = await call<{ item: WorkItem; others: WorkItem[] }>("start_work", p);
+      const { item, others, requests = [] } = await call<{ item: WorkItem; others: WorkItem[]; requests?: OtherRequest[] }>("start_work", p);
       return reply(`On the board as #${item.id}, branch ${item.branch}. Set status to done with update_work when it is merged or dropped.\n${
-        others.length ? `\nIn progress by teammates in this repo:\n${others.map(describeWork).join("\n")}\n\n${ON_OVERLAP}` : "Nobody else has work in progress in this repo."}`);
+        others.length ? `\nIn progress by teammates in this repo:\n${others.map(describeWork).join("\n")}\n\n${ON_OVERLAP}` : "Nobody else has work in progress in this repo."}${
+        requests.length ? `\n\nOther open merge requests in this repo:\n${requests.slice(0, 30).map((r) => `!${r.number} by ${r.author}: ${r.title} ${r.url}`).join("\n")}` : ""}`);
     });
     server.registerTool("update_work", {
       description: "Change your work item: for example when the goal changed, a merge request was opened, or it is done.",

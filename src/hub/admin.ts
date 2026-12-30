@@ -1,5 +1,6 @@
 // Projects, accounts and access. Used by commands on the server.
 import { createHash, randomBytes } from "node:crypto";
+import type { HostRepo } from "./git-host.ts";
 import type { Store } from "./store.ts";
 
 const INVITE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -60,6 +61,18 @@ export class Admin {
   removeMember(project: string, account: string) {
     this.store.run("DELETE FROM memberships WHERE project = ? AND account = ?", this.id("projects", project), this.id("accounts", account));
   }
+  /** Its name is the last part of the address, which is also how clients name a checkout. */
+  addRepo(project: string, r: HostRepo): string {
+    const name = r.path.split("/").at(-1)!;
+    const id = this.id("projects", project);
+    if (this.store.one("SELECT 1 FROM repos WHERE project = ? AND name = ?", id, name)) throw new HubError(409, "exists", `There is already a repo called ${name} in ${project}.`);
+    this.store.run("INSERT INTO repos (project, name, kind, origin, path) VALUES (?, ?, ?, ?, ?)", id, name, r.kind, r.origin, r.path);
+    return name;
+  }
+  removeRepo(project: string, name: string) {
+    if (!this.store.run("DELETE FROM repos WHERE project = ? AND name = ?", this.id("projects", project), name).changes)
+      throw new HubError(404, "not-found", `There is no repo called ${name} in ${project}.`);
+  }
   /** Revokes one device, or all of an account's devices and unused invites. */
   revoke(account: string, device?: string): number {
     const id = this.id("accounts", account);
@@ -75,6 +88,8 @@ export class Admin {
         members: this.store.all(
           `SELECT a.name, m.role FROM memberships m JOIN accounts a ON a.id = m.account JOIN projects p ON p.id = m.project
            WHERE p.name = ? ORDER BY a.name`, p.name) as { name: string; role: string }[],
+        repos: this.store.all("SELECT r.* FROM repos r JOIN projects p ON p.id = r.project WHERE p.name = ? ORDER BY r.name", p.name)
+          .map((r) => ({ address: `${r.origin}/${r.path}`, problem: r.problem as string | null })),
       })),
       accounts: this.store.all("SELECT id, name FROM accounts ORDER BY name").map((a) => ({
         name: a.name as string,

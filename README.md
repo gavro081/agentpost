@@ -26,6 +26,20 @@ Make at least one person in each project an admin with `member-add shop ana --ad
 
 Put a reverse proxy with HTTPS in front of it, and let it set `X-Forwarded-Proto`. Clients refuse plain HTTP, except to `localhost` (for example through `ssh -L 8787:localhost:8787 server`). Back up the `/data` volume.
 
+### Merge requests
+
+The hub can show open merge requests from GitLab or pull requests from GitHub on the work board, and close work when it is merged. Give the hub a token for each host, and add the repos:
+
+```sh
+docker run ... -e AGENTPOST_GIT_TOKENS="gitlab.example.com=glpat-... github.com=github_pat_..." agentpost-hub
+docker exec agentpost agentpost-hub repo-add shop https://gitlab.example.com/team/shop
+```
+
+- Use a token of a bot account or of the project, limited to these repos. To read, GitLab needs the `read_api` scope, and GitHub needs read access to pull requests.
+- A project admin can switch on **Notes as comments** on the web page. Notes about work with an open merge request are then also posted there, for everyone who can see it. This needs `api` on GitLab, and write access to pull requests on GitHub.
+- The hub asks once a minute, so the Git host does not need to reach the hub.
+- Merge requests from forks are listed, but not matched to anyone's work.
+
 ## Set up a client
 
 Needs Node 24 or newer, and Claude Code, Codex or OpenCode for answering.

@@ -5,6 +5,8 @@ import { api, enc, useLive } from "./api.ts";
 const FEATURES = [
   ["files", "Files", "Agents can fetch files that are not in git from teammates’ machines."],
   ["board", "Work board", "Shows who is working on what, and warns about overlaps."],
+  ["host", "Merge requests", "Shows open merge requests on the work board, and closes work when it is merged. A server admin has to add the repos first."],
+  ["comments", "Notes as comments", "Notes about work with an open merge request are also posted there. Everyone who can see the merge request can read them."],
 ] as const;
 
 export function People({ me, project, changed }: { me: Me; project: Me["projects"][number]; changed: () => Promise<void> }) {

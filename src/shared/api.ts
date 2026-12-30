@@ -94,6 +94,15 @@ export interface WorkItem {
   /** Threads about this work. */
   notes: string[];
 }
+/** An open merge request that belongs to nobody's item on the board. */
+export interface OtherRequest {
+  repo: string;
+  number: number;
+  title: string;
+  author: string;
+  url: string;
+  updatedAt: number;
+}
 export interface Overlap {
   id: string;
   mine: WorkItem;
@@ -102,7 +111,13 @@ export interface Overlap {
   updatedAt: number;
 }
 
-export const FeaturesBody = z.strictObject({ files: z.boolean(), board: z.boolean() });
+export const FeaturesBody = z.strictObject({
+  files: z.boolean(), board: z.boolean(),
+  /** Merge requests on the board. Does nothing until a server admin has added a repo. */
+  host: z.boolean().default(true),
+  /** Notes about work with an open merge request are also posted there. */
+  comments: z.boolean().default(false),
+});
 export type Features = z.infer<typeof FeaturesBody>;
 const count = z.number().int().min(0);
 export const UsageBody = z.strictObject({ model: name, runs: count.max(1), input: count, cached: count, output: count });
@@ -184,6 +199,8 @@ export interface ThreadSummary {
   parent: string | null;
   /** What it is about, if it is about someone's work. */
   work: { id: number; goal: string | null; branch: string } | null;
+  /** The merge request where this note is also posted as a comment. */
+  comment: { url: string; state: "waiting" | "sending" | "sent" | "failed" } | null;
   text: string;
   action: { name: string; params: Record<string, string> } | null;
   createdAt: number;
