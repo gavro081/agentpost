@@ -66,7 +66,7 @@ export class Admin {
     const name = r.path.split("/").at(-1)!;
     const id = this.id("projects", project);
     if (this.store.one("SELECT 1 FROM repos WHERE project = ? AND name = ?", id, name)) throw new HubError(409, "exists", `There is already a repo called ${name} in ${project}.`);
-    this.store.run("INSERT INTO repos (project, name, kind, origin, path) VALUES (?, ?, ?, ?, ?)", id, name, r.kind, r.origin, r.path);
+    this.store.run("INSERT INTO repos (id, project, name, kind, origin, path) VALUES (?, ?, ?, ?, ?, ?)", this.store.nextId("repos"), id, name, r.kind, r.origin, r.path);
     return name;
   }
   removeRepo(project: string, name: string) {
@@ -76,10 +76,20 @@ export class Admin {
   /** Revokes one device, or all of an account's devices and unused invites. */
   revoke(account: string, device?: string): number {
     const id = this.id("accounts", account);
-    if (device !== undefined) return Number(this.store.run("DELETE FROM devices WHERE account = ? AND name = ?", id, device).changes);
-    this.store.run("DELETE FROM invites WHERE account = ?", id);
-    this.store.run("DELETE FROM web_access WHERE account = ?", id);
-    return Number(this.store.run("DELETE FROM devices WHERE account = ?", id).changes);
+    return this.store.transaction(() => {
+      if (device === undefined) {
+        this.store.run("DELETE FROM invites WHERE account = ?", id);
+        this.store.run("DELETE FROM web_access WHERE account = ?", id);
+      }
+      const devices = this.store.all("SELECT id FROM devices WHERE account = ? AND name = coalesce(?, name)", id, device ?? null);
+      for (const d of devices) {
+        // Web pages opened from it end as well. Older ones do not say where they were opened.
+        this.store.run("DELETE FROM web_access WHERE account = ? AND coalesce(device, ?) = ?", id, d.id, d.id);
+        for (const table of ["profiles", "shared_names", "seen_on"]) this.store.run(`DELETE FROM ${table} WHERE device = ?`, d.id);
+        this.store.run("DELETE FROM devices WHERE id = ?", d.id);
+      }
+      return devices.length;
+    });
   }
   list() {
     return {
@@ -105,7 +115,7 @@ export class Admin {
       if (!invite) throw new HubError(401, "bad-invite", "This invite code is wrong, used or expired. Ask an admin for a new one.");
       this.store.run("DELETE FROM invites WHERE hash = ?", hash(code));
       const token = secret("agentpost");
-      this.store.run("INSERT INTO devices (account, name, hash, created) VALUES (?, ?, ?, ?)", invite.account, device, hash(token), this.now());
+      this.store.run("INSERT INTO devices (id, account, name, hash, created) VALUES (?, ?, ?, ?, ?)", this.store.nextId("devices"), invite.account, device, hash(token), this.now());
       return { token, account: invite.name };
     });
   }

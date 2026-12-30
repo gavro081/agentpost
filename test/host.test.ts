@@ -10,18 +10,19 @@ import { SendBody } from "../src/shared/api.ts";
 const iso = (t: number) => new Date(t).toISOString();
 
 describe.each(["gitlab", "github"])("merge requests from %s", (kind) => {
-  let server: Server, origin: string, asked: { method: string; url: string; auth?: string; body: any }[], fail: number | "hang up" | undefined;
+  let server: Server, origin: string, asked: { method: string; url: string; auth?: string; body: any }[], fail: number | "hang up" | undefined, onPost: () => void;
   let list: { n: number; branch: string; state: "open" | "merged" | "closed"; at: number; fork?: boolean; target?: string }[];
   let store: Store, hub: Hub, sync: GitSync, clock: number, c: Record<string, Caller>;
   const raw = (m: (typeof list)[number]) => kind === "gitlab"
     ? { iid: m.n, title: `T${m.n}`, author: { username: "zoe" }, web_url: `https://h/${m.n}`, source_branch: m.branch, target_branch: m.target ?? "main", source_project_id: m.fork ? 2 : 1, target_project_id: 1, state: m.state === "open" ? "opened" : m.state, merged_at: m.state === "merged" ? iso(m.at) : null, updated_at: iso(m.at) }
     : { number: m.n, title: `T${m.n}`, user: { login: "zoe" }, html_url: `https://h/${m.n}`, head: { ref: m.branch, repo: { id: m.fork ? 2 : 1 } }, base: { repo: { id: 1 } }, state: m.state === "open" ? "open" : "closed", merged_at: m.state === "merged" ? iso(m.at) : null, updated_at: iso(m.at) };
   beforeEach(async () => {
-    [asked, list, fail, clock] = [[], [], undefined, 1_800_000_000_000];
+    [asked, list, fail, clock, onPost] = [[], [], undefined, 1_800_000_000_000, () => {}];
     server = createServer(async (req, res) => {
       let body = "";
       for await (const d of req) body += d;
       asked.push({ method: req.method!, url: req.url!, auth: req.headers.authorization, body: body && JSON.parse(body) });
+      if (req.method === "POST") onPost();
       if (fail === "hang up") return void req.socket.destroy();
       if (fail) return void res.writeHead(fail, { location: "http://127.0.0.1:1/" }).end("{}");
       const page = Number(new URL(req.url!, "http://x").searchParams.get("page"));
@@ -71,7 +72,7 @@ describe.each(["gitlab", "github"])("merge requests from %s", (kind) => {
     list = [{ n: 1, branch: "cart", state: "open", at: clock }];
     await sync.sync();
     clock += 60_000;
-    list = [{ n: 1, branch: "cart", state: "merged", at: clock }, { n: 2, branch: "docs", state: "merged", at: clock - 90_000 }];
+    list = [{ n: 1, branch: "cart", state: "merged", at: clock }, { n: 2, branch: "docs", state: "merged", at: clock - 10 * 60_000 }];
     clock += 1000;
     await sync.sync();
     expect(board().map((w) => w.branch)).toEqual(["docs"]);
@@ -81,7 +82,7 @@ describe.each(["gitlab", "github"])("merge requests from %s", (kind) => {
     expect(board()).toHaveLength(2);
   });
   it("reads all pages the first time, and later only what changed", async () => {
-    list = Array.from({ length: 150 }, (_, i) => ({ n: i + 1, branch: `b${i}`, state: "open" as const, at: clock - i * 1000 }));
+    list = Array.from({ length: 150 }, (_, i) => ({ n: i + 1, branch: `b${i}`, state: "open" as const, at: clock - i * 10_000 }));
     await sync.sync();
     expect(others()).toHaveLength(150);
     asked = [];
@@ -118,7 +119,7 @@ describe.each(["gitlab", "github"])("merge requests from %s", (kind) => {
     const read = sync as unknown as { read: () => Promise<void> };
     read.read = async () => {};
     const [a] = [note("first")];
-    fail = 502;
+    fail = 429;
     await sync.sync();
     expect(hub.thread(c.ana!, a.id).comment!.state).toBe("waiting");
     await sync.sync();
@@ -127,6 +128,61 @@ describe.each(["gitlab", "github"])("merge requests from %s", (kind) => {
     fail = "hang up";
     await sync.sync();
     expect(hub.thread(c.ana!, a.id).comment!.state).toBe("failed");
+    // A proxy can answer like this after the host has stored the comment. And a refusal does not hold up the next one.
+    asked = [];
+    for (const status of [504, 403]) {
+      const [b, d] = [note(`b${status}`), note(`d${status}`)];
+      fail = status;
+      await sync.sync();
+      await sync.sync();
+      expect([b, d].map((x) => hub.thread(c.ana!, x.id).comment!.state)).toEqual(["failed", "failed"]);
+    }
+    expect(posts()).toHaveLength(4);
+  });
+  it("stops posting as soon as it is switched off or the repo is removed, also for later", async () => {
+    report("ana", "cart");
+    list = [{ n: 7, branch: "cart", state: "open", at: clock }];
+    await sync.sync();
+    comments(true);
+    ["a", "b", "c"].forEach(note);
+    onPost = () => comments(false);
+    await sync.sync();
+    expect(posts()).toHaveLength(1);
+    comments(true);
+    await sync.sync();
+    expect(posts()).toHaveLength(1);
+    ["d", "e"].forEach(note);
+    onPost = () => new Admin(store).removeRepo("shop", "shop");
+    await sync.sync();
+    expect(posts()).toHaveLength(2);
+  });
+  it("keeps work while another merge request for its branch is open", async () => {
+    report("ana", "cart");
+    list = [{ n: 7, branch: "cart", state: "open", at: clock }];
+    await sync.sync();
+    report("ana");
+    clock += 10_000;
+    list = [{ n: 7, branch: "cart", state: "closed", at: clock }, { n: 8, branch: "cart", state: "merged", at: clock }, { n: 9, branch: "cart", state: "open", at: clock }];
+    await sync.sync();
+    expect(board()).toMatchObject([{ branch: "cart", link: "https://h/9" }]);
+    clock += 10_000;
+    list = [{ n: 9, branch: "cart", state: "merged", at: clock }];
+    // The link is added just after the merge.
+    clock += 5000;
+    hub.board.update(c.ana!, "shop", board()[0]!.id, { link: "https://h/9" });
+    await sync.sync();
+    expect(board()).toEqual([]);
+  });
+  it("sees a merge that shows up late, and does not bring back merged branches", async () => {
+    list = [{ n: 1, branch: "x", state: "open", at: clock }];
+    report("ana", "cart");
+    await sync.sync();
+    list.push({ n: 2, branch: "cart", state: "merged", at: clock - 60_000 });
+    await sync.sync();
+    expect(board()).toEqual([]);
+    report("ana");
+    hub.board.report(c.ana!, "shop", { items: [{ repo: "shop", branch: "cart", paths: ["a.ts"], changed: clock - 120_000 }] });
+    expect(board()).toEqual([]);
   });
   it("shows a problem, does not follow redirects, and is off when switched off", async () => {
     fail = 301;
@@ -157,4 +213,6 @@ it("reads addresses and tokens", () => {
   expect(parseTokens("A.example=x=1, b.example:8443=y")).toEqual(new Map([["a.example", "x=1"], ["b.example:8443", "y"]]));
   expect(() => parseTokens("just-a-token")).toThrow(/must look like/);
   expect(commentText("ana", "12345678-9", "x")).toContain("(thread 12345678)");
+  const tamed = commentText("ana", "1", "&#64;all &commat;all <img src=x> ![x](https://evil/p.png)");
+  for (const bad of ["&#", "&c", "<i", "!["]) expect(tamed).not.toContain(bad);
 });

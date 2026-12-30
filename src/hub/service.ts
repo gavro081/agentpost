@@ -73,7 +73,13 @@ export class Hub {
   // ---- project admins ----
 
   setFeatures(c: Caller, project: string, features: Features) {
-    this.store.run("UPDATE projects SET features = ? WHERE id = ?", JSON.stringify(features), this.adminOf(c, project));
+    const id = this.adminOf(c, project);
+    this.store.transaction(() => {
+      this.store.run("UPDATE projects SET features = ? WHERE id = ?", JSON.stringify(features), id);
+      // What waits now must not go out when it is switched on again much later.
+      if (!features.board || !features.host || !features.comments)
+        this.store.run("UPDATE comments SET state = 'failed' WHERE state = 'waiting' AND repo IN (SELECT id FROM repos WHERE project = ?)", id);
+    });
   }
   setMember(c: Caller, project: string, name: string, role: Member["role"]) {
     const projectId = this.adminOf(c, project);
@@ -116,7 +122,7 @@ export class Hub {
   webCode(c: Caller): string {
     const code = secret("web");
     this.store.run("DELETE FROM web_access WHERE expires < ?", this.now());
-    this.store.run("INSERT INTO web_access VALUES (?, ?, 'code', ?)", hash(code), c.account, this.now() + 5 * 60 * 1000);
+    this.store.run("INSERT INTO web_access (hash, account, kind, expires, device) VALUES (?, ?, 'code', ?, ?)", hash(code), c.account, this.now() + 5 * 60 * 1000, c.device);
     return code;
   }
   webSession(code: string): string {

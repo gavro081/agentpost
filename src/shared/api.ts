@@ -102,6 +102,8 @@ export interface OtherRequest {
   author: string;
   url: string;
   updatedAt: number;
+  /** From a fork, so possibly from anyone on the internet. */
+  fork: boolean;
 }
 export interface Overlap {
   id: string;

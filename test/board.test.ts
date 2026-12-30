@@ -65,6 +65,31 @@ describe("the hub's board", () => {
     report("ana", "a", []);
     expect(hub.board.list(c.ana!, "shop")).toMatchObject([{ id: item.id, goal: "faster cart" }]);
   });
+  it("keeps work that another device still has, and gives no device or item an old number", () => {
+    const code = admin.invite("ana");
+    c.desk = hub.authenticate(admin.login(code, "desk").token)!;
+    report("ana", "a", ["x.ts"]);
+    report("desk", "a", ["x.ts"]);
+    const { id } = hub.board.list(c.ana!, "shop")[0]!;
+    report("ana", "a", []);
+    expect(hub.board.list(c.ana!, "shop")).toHaveLength(1);
+    hub.publishNames(c.desk, "shop", { files: [{ path: "a", size: 1, changed: 1, ask: false }] });
+    const page = hub.webCaller(hub.webSession(hub.webCode(c.desk)));
+    expect(page).toBeDefined();
+    const [mine, old] = [hub.webSession(hub.webCode(c.ana!)), hub.webSession(hub.webCode(c.desk))];
+    admin.revoke("ana", "desk");
+    expect([hub.webCaller(mine), hub.webCaller(old)]).toEqual([expect.anything(), undefined]);
+    admin.addMember("shop", "eve");
+    c.eve = hub.authenticate(admin.login(admin.invite("eve"), "phone").token)!;
+    expect(c.eve.device).toBeGreaterThan(c.desk.device);
+    expect(hub.sharedNames(c.eve, "shop")).toEqual([]);
+    report("eve", "e", []);
+    expect(hub.board.list(c.ana!, "shop")).toHaveLength(1);
+    report("ana", "a", ["x.ts"]);
+    report("ana", "a", []);
+    report("ana", "b", ["x.ts"]);
+    expect(hub.board.list(c.ana!, "shop")[0]!.id).toBeGreaterThan(id);
+  });
   it("start shows what others do in that repo", () => {
     hub.board.start(c.ana!, "shop", { repo: "shop", branch: "a", goal: "faster cart", areas: ["cart"] });
     const r = hub.board.start(c.ben!, "shop", { repo: "shop", branch: "b", goal: "cart speed", areas: [] });
