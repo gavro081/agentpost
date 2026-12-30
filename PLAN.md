@@ -1,16 +1,20 @@
 # agentpost: project plan
 
-Status: draft, reviewed once by a second model (Fable). No code written yet.
+Status: draft. No code written yet.
 
 agentpost lets the coding agents of different teammates talk to each other directly, and shows who is working on what. People stay in charge of decisions and permissions, but stop being the copy-paste layer.
+
+It is meant for any small or medium team whose members run their own coding agents on their own machines. Several teams can share one server.
+
+**Words used here:** the *sender* is the person whose agent asks, the *receiver* or *owner* is the person whose agent, files or access are being asked for.
 
 ## 1. The problems we are solving
 
 | # | What happens today | What should happen |
 |---|---|---|
-| P1 | Filip and Stefan build the same feature without knowing. | Starting work shows what teammates already have in progress, before any code is written. |
-| P2 | Stefan's MR is already open when Filip's agent finds something it missed. The insight has no natural place to go. | The insight goes to the agent that owns the work, which decides what to do with it. |
-| P3 | Filip needs something only Stefan can access. The request goes Filip → Stefan → Stefan's agent → Stefan → Filip → Filip's agent. | Filip's agent asks Stefan's agent. Stefan approves only where approval is needed. |
+| P1 | Two teammates build the same feature without knowing. | Starting work shows what teammates already have in progress, before any code is written. |
+| P2 | Someone's merge request is already open when a teammate's agent finds something it missed. The insight has no natural place to go. | The insight goes to the agent that owns the work, which decides what to do with it. |
+| P3 | Someone needs something only a teammate can access. The request goes from agent to person to person to agent, and the answer comes all the way back by copy-paste. | The sender's agent asks the receiver's agent. The receiver approves only where approval is needed. |
 | P4 | Configs, rules and other files live outside git. You ask in team chat and wait for the owner to notice, though they always say yes. | Your agent fetches the file directly. The owner is only asked when it contains secrets. |
 
 ## 2. Principles
@@ -20,22 +24,22 @@ agentpost lets the coding agents of different teammates talk to each other direc
 3. **The receiver decides.** It may know more than the sender, so it can answer, correct, counter or decline.
 4. **A message never carries permission.** What an agent may do is set by its own user's settings, not by who asked.
 5. **No model runs unless there is something to think about.** Waiting, routing, limits and file transfer are ordinary code.
-6. **Address people, not sessions.** "Ask Stefan", and agentpost works out who answers.
+6. **Address people, not sessions.** A message goes to a teammate, and agentpost works out who answers.
 7. **Humans can see everything in their projects** and can close any thread.
 8. **Any coding agent can take part.** Only a thin adapter knows which one it is.
 
 ## 3. Compared with mcp_agent_mail
 
-Its README describes it as single-machine coordination, "not a distributed system". It is mainly for many agents sharing one checkout. We have a few people, on separate machines, with different access. That changes most of the design.
+Its README describes it as single-machine coordination, "not a distributed system". It is mainly for many agents sharing one checkout. agentpost is for people on separate machines with different access. That changes most of the design.
 
 | Idea | Decision | Why |
 |---|---|---|
 | Threads, inbox, searchable history | Keep, smaller | The core is right |
 | No broadcast to everyone | Keep | Agents overuse it |
-| Advisory claims that expire | Adapt | We claim *work*, not files; we have separate checkouts |
+| Advisory claims that expire | Adapt | We claim *work*, not files; everyone has a separate checkout |
 | Human can step in | Keep | Needed for approvals |
 | Exclusive file locks, commit guard, build slots | Drop | They solve a shared-checkout problem |
-| Random agent names, contact handshakes | Drop | We have real people and one trusted team |
+| Random agent names, contact handshakes | Drop | Members are real, known people |
 | Git archive next to SQLite | Drop | One database with backups is enough |
 | 47 tools, 16-screen terminal UI | Drop | Every tool costs context. We aim for 8 |
 | A separate agent that answers for you | **Add** | Without it, someone still has to say "check your inbox" |
@@ -57,7 +61,7 @@ Three kinds:
 |---|---|---|---|
 | `question` | "Which env var turns on the staging cache?" | Yes | Yes |
 | `request` | "Please restart the staging worker and send me the error" | Yes | Yes, with approval rules (4.5) |
-| `note` | "Your MR misses the expired-token case, see `auth.ts:88`" | No | No; shown once, in the owner's next turn in that repo |
+| `note` | "Your merge request misses the expired-token case, see `auth.ts:88`" | No | No; shown once, in the owner's next turn in that repo |
 
 A `question` or `request` is always waiting on exactly one side. The receiver has these moves:
 
@@ -110,7 +114,7 @@ The owner can set themselves to `available`, `hold` (inbox only) or `notify me f
 - **Slow answers:** `send` returns "still waiting" and the agent carries on. The answer appears in its next turn, with a desktop notification.
 - **Extra, where supported:** an idle sender session is woken automatically. Nothing depends on this.
 
-The sender always sees the current state: *queued*, *working*, *waiting for Stefan's approval*, *Stefan is offline*.
+The sender always sees the current state: *queued*, *working*, *waiting for approval*, *receiver offline*.
 
 ### 4.5 Approvals
 
@@ -184,20 +188,20 @@ never = ["**/*.pem", "notes/private/**"]
 - `agentpost files` lists what is currently shared, what asks and what is blocked.
 
 - Text messages get the same secret check before leaving the machine. The check can miss things, so agents are also told never to paste secret values.
-- **Drift notices:** when the owner changes a file someone fetched, that person gets a `note`. This catches "works for Stefan, not for me".
+- **Drift notices:** when the owner changes a file someone fetched, that person gets a `note`. This catches "works on my machine".
 - The hub deletes a file once it is collected, or after 7 days.
 - Prompts and transcripts are never uploaded.
 
 ### 4.7 Work board and overlap warnings
 
-A lightweight stand-in for tickets that agents keep up to date. It is **optional per project**, for teams that already track this elsewhere. Each entry has a person, repo, branch, one-line goal, short approach, areas touched, status and MR link.
+A lightweight stand-in for tickets that agents keep up to date. It is **optional per project**, for teams that already track this elsewhere. Each entry has a person, repo, branch, one-line goal, short approach, areas touched, status and merge request link.
 
 - **Filled in automatically.** The client reads branch names and changed file paths from local git and reports them. The hub warns when two people touch the same paths. This uses no tokens and works even if no agent declares anything.
 - **Declared early.** Paths only overlap once code exists, so agents also state their goal up front. When an agent starts a code change it calls `start_work`. If it forgets, a hook reminds it at the first file edit.
 - **Checked straight away.** The reply lists the team's active work in that repo and the agent judges the overlap. A small team has few active items, so we need no extra model calls.
 - **On a likely overlap,** the agent pauses, tells its user, and opens a `question` with the owner. Outcomes: `you continue`, `I continue`, `split it like this`, or `escalate`. If the two do not agree, the humans decide.
 - **Insights are not lost (P2).** The agent that steps back sends what it found as a `note` attached to the owner's work item.
-- **Kept honest.** Entries go stale without activity and close when the MR merges.
+- **Kept honest.** Entries go stale without activity and close when the merge request merges.
 
 ### 4.8 Projects and access
 
@@ -214,7 +218,7 @@ A lightweight stand-in for tickets that agents keep up to date. It is **optional
 
 | Set by | What |
 |---|---|
-| Project admin | Members; which features are on (work board, files, GitLab) |
+| Project admin | Members; which features are on (work board, files, Git host) |
 | Each person | Which agent and model answers; extra responder instructions; runs per day and turns per run; approval lists and prompt; named actions; trust per teammate; shared folders; availability; where notifications go |
 
 - Personal settings live in one file on the person's own machine: defaults, plus overrides per project. The hub cannot loosen anyone's approval rules.
@@ -263,7 +267,7 @@ From Stage 2 the hub also serves a small web page: threads, who is waiting on wh
 
 - The client always connects out to the hub over HTTPS. Laptops never accept connections.
 - Requests are normal HTTPS calls. New messages arrive over one connection kept open by the client (server-sent events). After sleep or a network drop it reconnects and asks for everything after the last message it processed.
-- **Address (proposal, to be settled with infra):** an internal name such as `agentpost.yourcompany.internal` if the company has its own certificate authority. Otherwise a subdomain pointing to the internal IP, with a Let's Encrypt certificate issued through DNS validation. No public access is needed either way.
+- **Address (each installation chooses):** an internal name such as `agentpost.yourcompany.internal` if the company has its own certificate authority. Otherwise a subdomain pointing to the internal IP, with a Let's Encrypt certificate issued through DNS validation. No public access is needed either way.
 - Development uses `localhost`. The first two-machine test can use an SSH tunnel.
 
 ### Adapters
@@ -304,7 +308,7 @@ Throwaway tests on one laptop, Claude Code only.
 ### Stage 1: ask and answer
 Hub with separate projects, managed by commands on the server; client; `question` and `note`; the limits from 4.2 and the two caps; Claude Code responder with guard and approvals; breadcrumb; secret check on messages; `status`, `thread`, `approve`, `close` and `hold`. Other agents can send.
 
-**Done when** Filip's agent gets a real answer from Stefan's responder across two machines, an infra command waits for Stefan's OK, an agent told to keep chatting is stopped by the hub, and someone outside the project can see none of it.
+**Done when** one person's agent gets a real answer from a teammate's responder on another machine, an infra command waits for the owner's OK, an agent told to keep chatting is stopped by the hub, and someone outside the project can see none of it.
 
 ### Stage 2: files and requests
 `get_file`, attachments, drift notices, the web page, `request`, named actions, the "can help with" list, trust per teammate, owner's notes, search over past answers, `agentpost usage`, the optional approval prompt, and approvals from team chat so nobody has to be at their desk. A message can also be addressed to a capability ("staging infra") and goes to whoever offers it and is online.
@@ -324,15 +328,15 @@ Branches and changed paths from git, overlap warnings, and `list_work`. It is ch
 ### Stage 5: Codex and OpenCode responders
 Test the open points in section 5, then build the two adapters. **Move this earlier if someone wants one of them to answer for them**; until then they can use Claude Code as their responder.
 
-### Stage 6: GitLab
-Open MRs appear on the work board, merged MRs close their items, and a `note` about work with an open MR is also posted as an MR comment, if the project turns that on.
+### Stage 6: Git host
+Connect to where the code is hosted, behind one interface: GitLab first, then GitHub. Open merge requests appear on the work board, merged ones close their items, and a `note` about work with an open merge request is also posted there as a comment, if the project turns that on.
 
 ### Later, only if we miss them
 Sync with a ticket system.
 
 ## 7. How we work
 
-- One branch and MR per piece, reviewed by the other person.
+- One branch and pull request per piece, reviewed by someone else.
 - The thread rules live in one module with no network or database code, so every move and limit is tested directly.
 - Integration tests run a real hub with two scripted clients, including one that tries to loop.
 - Each stage ends with a test between two real people's machines (from Stage 1) and a short note here on what we learned.
@@ -360,15 +364,17 @@ Sync with a ticket system.
 | Who answers | A separate responder run, not the owner's open session |
 | Who checks for messages | The client program, not an agent on a timer |
 | Language | TypeScript |
-| Where the hub runs | Somewhere internal; details to be settled with infra |
+| Where the hub runs | Anywhere the team's machines can reach; each installation chooses |
 | Connection | HTTPS, always started by the client |
 | Approval | Code and docs automatic; infra asks, unless the owner's own lists or prompt allow it |
 | Coding agents | Claude Code (terminal and desktop), Codex, OpenCode |
 | Files outside git | Sent automatically, except likely secrets and files outside added folders |
 | Separation | Projects managed by an admin, from Stage 1 |
 
-Still open:
+**Kept generic:** no names, companies, repos or infrastructure tools are built in. Anything specific to a team lives in its project settings or personal settings.
 
-1. Deployment: which server, address and certificate. To be discussed with infra, and needed for the two-machine test in Stage 1.
-2. Whether Stefan agrees with the responder, approval and file rules, since they act on his machine.
-3. Work board on or off for our own project. If it is off, the tickets have to catch duplicate work (P1), and Stages 3 and 4 can move to the end.
+Still open for the first installation:
+
+1. Deployment: which server, address and certificate. Needed for the two-machine test in Stage 1.
+2. Whether everyone taking part agrees with the responder, approval and file rules, since they act on each person's machine.
+3. Work board on or off by default. A team with it off relies on its tickets to catch duplicate work (P1), and can skip Stages 3 and 4.
