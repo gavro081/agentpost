@@ -3,10 +3,10 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import type { Availability, MoveInput, SendInput, Thread, ThreadSummary } from "../shared/api.ts";
+import { ProfileBody, type Availability, type Me, type MoveInput, type SendInput, type Thread, type ThreadSummary } from "../shared/api.ts";
 import type { Adapter, RunRequest, RunResult } from "./adapters/adapter.ts";
 import { buildCommand, describeParameter, runAction } from "./actions.ts";
-import { forProject, git, inside, loadConfig, projectOf, repoName, trustIn, type Config } from "./config.ts";
+import { configReader, forProject, git, inside, projectOf, repoName, trustIn, type Config } from "./config.ts";
 import { exactPatterns, judge, skipSecrets, targetOf, type ToolCall, type Verdict } from "./guard.ts";
 import { Exchange, type Uploaded } from "./exchange.ts";
 import { listShared } from "./files.ts";
@@ -25,6 +25,8 @@ import { checkouts, currentWork } from "./work.ts";
 import { closeWorkspace, hasWorkspace, openWorkspace, type Workspace } from "./workspace.ts";
 
 const CHECK_MS = 60_000;
+/** A file that is just being saved can look broken for a moment. */
+const SAVING_MS = 2000;
 const RUN_LIMIT_MS = 15 * 60_000;
 /** Agents are given up on after 4 seconds. `agentpost stop` waits 15 for all of it. */
 const STOP_LIMIT_MS = 8000;
@@ -56,7 +58,7 @@ export interface GuardAnswer {
 /** Team chat, as a second place to decide about approvals. */
 export interface Chat {
   ask: (a: Approval) => Promise<void>;
-  /** Updates messages about approvals that are no longer pending. */
+  /** Updates messages about approvals that are no longer pending, and sends the ones that did not arrive. */
   sync: () => Promise<void>;
   stop: () => void;
 }
@@ -64,6 +66,8 @@ export interface ChatOptions {
   state: State;
   describe: (a: Approval) => string;
   decide: (id: number, approve: boolean) => Promise<unknown>;
+  /** What the owner should have been asked about by now. */
+  waiting: () => Approval[];
   log: (line: string) => void;
 }
 export interface DaemonOptions {
@@ -101,6 +105,8 @@ export class Daemon {
   private readonly told = new Set<string>();
   /** What the owner has to fix, shown in `status`. It stays on this machine. */
   private readonly problems = new Map<string, string>();
+  /** Parts of the periodic check that fail, and why. */
+  private readonly failing = new Map<string, string>();
   private readonly retryAt = new Map<string, number>();
   private readonly guardProof = new Map<string, { version: string; result: Promise<string | undefined> }>();
   /** Unknown until the hub has told us, and then nobody is started. */
@@ -113,10 +119,33 @@ export class Daemon {
   private nextCheck: Promise<void> | undefined;
 
   constructor(options: DaemonOptions) {
-    this.o = { config: loadConfig, now: Date.now, ping: async () => {}, log: (l) => console.log(new Date().toISOString(), l), ...options };
+    this.o = {
+      now: Date.now, ping: async () => {}, log: (l) => console.log(new Date().toISOString(), l), ...options,
+      config: this.keepLast(options.config ?? configReader()),
+    };
     const { hub, state, config, now, log } = this.o;
-    this.chat = options.chat?.({ state, describe: describeCall, decide: (id, approve) => this.approve({ id, approve }), log });
-    this.files = new Exchange({ hub, state, config, now, log, tell: (...a) => this.tellOnce(...a) });
+    this.chat = options.chat?.({ state, describe: describeCall, decide: (id, approve) => this.approve({ id, approve }), waiting: this.waitingApprovals, log });
+    this.files = new Exchange({ hub, state, config, now, log, tell: (...a) => this.tellOnce(...a), step: this.step });
+  }
+  /** Settings that become invalid while this runs change nothing: the last valid rules stay in force. */
+  private keepLast(read: () => Config): () => Config {
+    let last = read();
+    return () => {
+      try {
+        last = read();
+        this.setProblem("config");
+        this.told.delete("config");
+      } catch (e) {
+        if (!this.problems.has("config")) setTimeout(() => this.tellAboutConfig(), SAVING_MS).unref();
+        this.setProblem("config", `The last valid settings stay in use until this is fixed. ${(e as Error).message}`);
+      }
+      return last;
+    };
+  }
+  private tellAboutConfig() {
+    this.o.config();
+    const problem = this.problems.get("config");
+    if (problem && !this.stopping.signal.aborted) this.tellOnce("config", "There is a mistake in your settings", problem);
   }
 
   // ---- connection ----
@@ -177,23 +206,44 @@ export class Daemon {
     return this.nextCheck;
   }
   private async checkEverything() {
+    await this.expireApprovals().catch((e: Error) => this.failed("approvals", e));
+    void this.chat?.sync().catch(this.chatFailed);
     try {
-      await this.expireApprovals();
-      void this.chat?.sync().catch(this.chatFailed);
       const me = await this.o.hub.me();
       this.availability = me.availability;
-      for (const p of me.projects)
-        for (const t of await this.o.hub.threads(p.name)) if (t.side) await this.check(t.id);
-      // A paused run belongs to a thread that may have been closed meanwhile.
-      for (const a of this.o.state.pending()) if (isThread(a)) await this.check(a.thread);
-      await this.files.checkAll();
-      for (const p of me.projects) await this.publishProfile(p.name);
       this.boards = me.projects.filter((p) => p.features.board).map((p) => p.name);
-      for (const p of this.boards) await this.reportWork(p);
-      await this.files.publish(me.projects.filter((p) => p.features.files).map((p) => p.name));
+      const thread = (id: string) => this.step(`thread ${short(id)}`, () => this.check(id));
+      for (const p of me.projects)
+        await this.step(`threads of ${p.name}`, async () => {
+          for (const t of await this.o.hub.threads(p.name)) if (t.side) await thread(t.id);
+        });
+      // A paused run belongs to a thread that may have been closed meanwhile.
+      for (const a of this.o.state.pending()) if (isThread(a)) await thread(a.thread);
+      await this.step("files", () => this.files.checkAll());
+      this.checkOffers(me);
+      for (const p of me.projects) await this.step(`offers in ${p.name}`, () => this.publishProfile(p.name));
+      for (const p of this.boards) await this.step(`work in ${p}`, () => this.reportWork(p));
+      await this.step("shared files", () => this.files.publish(me.projects.filter((p) => p.features.files).map((p) => p.name)));
+      this.failing.delete("check");
     } catch (e) {
-      if (!this.stopping.signal.aborted) this.o.log(`check: ${(e as Error).message}`);
+      this.failed("check", e as Error);
     }
+  }
+  /** One that fails does not stop the others, unless the hub cannot be reached at all. */
+  private step = async (what: string, work: () => Promise<unknown>) => {
+    try {
+      await work();
+      this.failing.delete(what);
+    } catch (e) {
+      await this.o.hub.me();
+      this.failed(what, e as Error);
+    }
+  };
+  /** Logged again only when it fails in another way, or after it worked. */
+  private failed(what: string, { message }: Error) {
+    if (this.stopping.signal.aborted || this.failing.get(what) === message) return;
+    this.failing.set(what, message);
+    this.o.log(what === "check" ? `check: ${message}` : `check: ${what}: ${message}`);
   }
 
   /** Tells the hub which branches and files are being changed here. */
@@ -221,13 +271,27 @@ export class Daemon {
     return fresh.map(describeOverlap);
   }
 
-  private async publishProfile(project: string) {
+  private profileOf(project: string) {
     const { helps, actions } = forProject(this.o.config(), project);
-    const profile = {
+    return {
       helps, actions: Object.entries(actions).map(([name, a]) => ({
         name, description: a.description, parameters: Object.fromEntries(Object.entries(a.parameters).map(([k, v]) => [k, describeParameter(v)])),
       })),
     };
+  }
+  /** The hub's limits. Shown as a problem, so that settings which were fine for an older version do not stop the client. */
+  private checkOffers(me: Me) {
+    const wrong = me.projects.flatMap(({ name }) => {
+      const profile = this.profileOf(name);
+      const issues = ProfileBody.safeParse(profile).error?.issues.slice(0, 3) ?? [];
+      return issues.map(({ path: [list, i, ...rest], message }) =>
+        `${name}: ${list === "helps" ? `can_help_with${i === undefined ? "" : `, entry ${Number(i) + 1}`}` : ["actions", ...(i === undefined ? [] : [profile.actions[Number(i)]!.name]), ...rest.map(String)].join(".")}: ${message}`);
+    });
+    this.setProblem("offers", wrong.length ? `Teammates do not see what you offer now, because the hub does not accept it. In config.toml, ${wrong.join("; ")}` : undefined);
+  }
+  private async publishProfile(project: string) {
+    const profile = this.profileOf(project);
+    if (!ProfileBody.safeParse(profile).success) return;
     const [key, text] = [`offers:${project}:${this.o.hub.signIn}`, JSON.stringify(profile)];
     if (this.o.state.get(key) === text) return;
     await this.o.hub.setProfile(project, profile);
@@ -317,6 +381,11 @@ export class Daemon {
     // Finding the program does not show that a notification which failed would work now.
     if (problem || this.problems.get("notify") === MISSING) this.setProblem("notify", problem);
   }
+  /** Without those of a run in progress, which may still be dropped, and those the owner's own agent tells them about. */
+  private waitingApprovals = () => {
+    const running = new Set([...this.runs.values()].map((r) => r.thread.id));
+    return this.o.state.pending().filter((a) => a.tool !== "attach" && !running.has(a.thread));
+  };
   private chatFailed = (e: Error) => this.o.log(`chat: ${e.message}`);
   private other = (t: ThreadSummary) => (t.side === "sender" ? t.to : t.from);
 
@@ -1150,6 +1219,7 @@ export class Daemon {
     const threads = await Promise.all(me.projects.map((p) => this.o.hub.threads(p.name)));
     const midnight = new Date(this.o.now()).setHours(0, 0, 0, 0);
     await this.checkNotify();
+    this.checkOffers(me);
     return {
       problems: [...this.problems.values()],
       me, connected: this.connected, threads: threads.flat(), approvals: this.o.state.pending(),

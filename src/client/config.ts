@@ -76,17 +76,32 @@ export const Config = z.strictObject({
 export type Config = z.output<typeof Config>;
 export type ResponderConfig = z.output<typeof Responder>;
 
-export function loadConfig(): Config {
+const readText = () => (existsSync(paths().config) ? readFileSync(paths().config, "utf8") : "");
+export function loadConfig(read = readText): Config {
   const file = paths().config;
-  let raw: unknown = {};
+  let raw: unknown;
   try {
-    if (existsSync(file)) raw = parse(readFileSync(file, "utf8"));
+    raw = parse(read());
   } catch (e) {
     throw new Error(`${file} is not valid TOML: ${(e as Error).message}`);
   }
   const result = Config.safeParse(raw);
   if (!result.success) throw new Error(`${file}:\n${z.prettifyError(result.error)}`);
   return result.data;
+}
+
+/**
+ * For the running client, which reads the settings again and again. Once the file had something in it, a missing or
+ * empty one is being written right now, or was lost. It must not replace the owner's rules with the defaults.
+ */
+export function configReader(): () => Config {
+  let had = false;
+  return () => {
+    const text = readText();
+    if (text.trim()) had = true;
+    else if (had) throw new Error(`${paths().config} is missing or empty. To use the defaults, put only a comment in it, like: # defaults`);
+    return loadConfig(() => text);
+  };
 }
 
 export function forProject(config: Config, project: string) {
