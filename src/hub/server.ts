@@ -58,7 +58,7 @@ export function buildServer(store: Store, now: () => number = Date.now): Fastify
   app.register(async (api) => {
     api.addHook("onRequest", async (req) => {
       const caller = hub.authenticate(token(req));
-      if (!caller) throw new HubError(401, "unauthorized", "Not signed in. Run `agentpost login`.");
+      if (!caller) throw new HubError(401, "unauthorized", "This device is not signed in, or no longer. Ask your admin for a new invite code, then run `agentpost login`.");
       req.caller = caller;
     });
 
