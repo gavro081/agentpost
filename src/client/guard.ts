@@ -120,6 +120,7 @@ function judgeCommand(command: string, rules: GuardRules): Verdict {
   if (parts.some((p) => rules.ask.some((r) => mentions(r, p)))) return ask("on your always-ask list");
   const git = parts.map((p) => harmless(p, rules.folder));
   if (parts.some((p) => p.some(looksSecretPath))) return ask("touches a file that looks like it contains secrets");
+  if (parts.some((p, i) => git[i] === FOLLOW && !rules.allow.some((r) => matches(r, p)))) return LEAVE_OUT_FOLLOW;
   if (parts.every((p, i) => git[i] || rules.allow.some((r) => matches(r, p)))) {
     const rewritten = git.some((g, i) => g && g.join("\0") !== parts[i]!.join("\0") && !rules.allow.some((r) => matches(r, parts[i]!)));
     if (!rewritten) return allow("on the automatic list");
@@ -133,6 +134,15 @@ const USE_FILE_TOOLS: Verdict = {
 };
 const quote = (w: string) => (/^[\w@%+=:,./-]+$/.test(w) ? w : `'${w.replaceAll("'", `'\\''`)}'`);
 
+/**
+ * `--follow` takes exactly one path, so the exclusions cannot be added. Without them it could print a secret file:
+ * it goes on under whatever name the file had before.
+ */
+const FOLLOW: string[] = [];
+const LEAVE_OUT_FOLLOW: Verdict = {
+  decision: "redirect",
+  reason: "git cannot use --follow together with -p here, because secret files have to be left out. Leave out --follow, or leave out -p and add --name-status to see the earlier names.",
+};
 // Git has many options that write files, run programs or read other places, so only known ones pass.
 const COMMON = /^(--stat|--name-only|--name-status|--shortstat|--oneline|--no-color|--no-pager|-w|-b)$/;
 const HISTORY = /^(-\d+|-n\d*|--max-count=\d+|--graph|--all|--decorate|--no-merges|--merges|--follow|--reverse|--first-parent|--(since|until|after|before|author|grep|format|pretty|date)=.*)$/s;
@@ -176,6 +186,7 @@ function readOnlyGit(words: string[], folder: string): string[] | undefined {
 
   const printsContent = sub === "show" || sub === "diff" || (sub === "log" && flags.some((f) => PATCH.test(f)));
   if (!printsContent) return words;
+  if (sub === "log" && flags.includes("--follow")) return FOLLOW;
   // `show HEAD:file` prints one file, whose name has been checked. It takes no exclusions.
   // In `HEAD^{/a:b}` and `HEAD:file..HEAD` the colon does not name one file, and git prints whole commits.
   if (refs.some((r) => r.includes(":")))

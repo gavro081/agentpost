@@ -9,7 +9,8 @@ import { inside } from "./config.ts";
 import { findSecret, looksSecretPath } from "./secrets.ts";
 
 export const MAX_FILE = 25 * 1024 * 1024;
-const MAX_NAMES = 2000;
+/** What the hub accepts per project. */
+export const MAX_NAMES = 5000;
 export const GENERATED = ["node_modules", ".git", "dist", "build", "out", "target", ".venv", "venv", "__pycache__", ".next", ".cache", ".gradle", "vendor", "coverage", ".turbo", ".pytest_cache"];
 
 export interface FileRules {
@@ -83,17 +84,28 @@ export async function listFolder(folder: string, rules: FileRules): Promise<(Sha
     ? (await git(folder, "ls-files", "-z", "--others", "--exclude-standard", "--", ".", ...skip)).split("\0").filter((p) => p && matchesAny(rules.share, p))
     : [];
   const result = [];
-  for (const path of [...ignored, ...others].sort().slice(0, MAX_NAMES)) {
+  // The rules come before the limit, so that files which are never sent take nobody's place.
+  // One more than fits shows that something was left out.
+  let offered = 0, never = 0, seen = 0;
+  for (const path of [...ignored, ...others].sort()) {
+    if (offered > MAX_NAMES) break;
+    // The client has other things to answer while it goes through a large folder.
+    if (++seen % 1000 === 0) await new Promise(setImmediate);
     const full = join(folder, path);
     const info = statSync(full, { throwIfNoEntry: false });
     if (!info?.isFile() || info.size > MAX_FILE) continue;
     const { decision, reason } = judgeFile(full, rules, ignored.has(path));
+    if (decision !== "never") offered++;
+    else if (never++ > MAX_NAMES) continue;
     result.push({ path: slashes(path), size: info.size, changed: Math.round(info.mtimeMs), ask: decision !== "send", decision, reason });
   }
   return result;
 }
 
-/** The files of all folders. Where two folders have the same name in them, later ones get the folder in front. */
+/**
+ * The files of all folders. Where two folders have the same name in them, later ones get the folder in front.
+ * `cut` says that there are more than are listed.
+ */
 export async function listShared(rules: FileRules) {
   const seen = new Set<string>();
   const result = [];
@@ -104,7 +116,8 @@ export async function listShared(rules: FileRules) {
       seen.add(path);
       result.push({ ...f, path });
     }
-  return result;
+  const offered = result.filter((f) => f.decision !== "never"), never = result.filter((f) => f.decision === "never");
+  return { files: [...offered.slice(0, MAX_NAMES), ...never.slice(0, MAX_NAMES)], cut: offered.length > MAX_NAMES || never.length > MAX_NAMES };
 }
 
 export async function isIgnored(path: string, folder: string): Promise<boolean> {

@@ -4,12 +4,12 @@ import { rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
-import type { Me, Thread, ThreadSummary, WorkItem } from "../shared/api.ts";
+import type { Me, Thread, ThreadSummary, Transfer, WorkItem } from "../shared/api.ts";
 import { claude } from "./adapters/claude.ts";
 import { codexAdapter } from "./adapters/codex.ts";
 import { opencodeAdapter } from "./adapters/opencode.ts";
 import { addFolder, ensureHome, loadConfig, loadCredentials, paths, projectOf, saveCredentials } from "./config.ts";
-import { Daemon, describeCall, short } from "./daemon.ts";
+import { Daemon, describeCall, isThread, short } from "./daemon.ts";
 import { checkDiscord, discordFile, helloDiscord, pingDiscord, saveDiscord } from "./discord.ts";
 import type { FetchResult } from "./exchange.ts";
 import { runHook } from "./hooks.ts";
@@ -82,7 +82,15 @@ async function restart(always = false) {
 const clean = (s: string) => s.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "?");
 const line = (t: ThreadSummary) => `  ${short(t.id)}  ${t.project}  ${t.from} → ${t.to}  [${t.status}]  ${clean(t.text).replace(/\s+/g, " ").slice(0, 80)}`;
 const showApproval = (x: Approval) =>
-  `  ${x.id}  for ${x.sender} in ${x.project}, thread ${short(x.thread)}\n     wants to run: ${clean(describeCall(x))}\n     because they asked: ${clean(x.asked).replace(/\s+/g, " ").slice(0, 160)}\n     asks you because: ${x.reason}`;
+  `  ${x.id}  for ${x.sender} in ${x.project}${isThread(x) ? `, thread ${short(x.thread)}` : ""}\n     wants to run: ${clean(describeCall(x))}\n     because they asked: ${clean(x.asked).replace(/\s+/g, " ").slice(0, 160)}\n     asks you because: ${x.reason}`;
+
+/** A requested file that has not been sent yet. */
+const showRequest = (t: Transfer, approvals: Approval[]) => {
+  const path = clean(t.path).replace(/\s+/g, " ");
+  if (t.side === "receiver") return `  ${t.project}  you asked ${t.owner} for ${path}: ${t.state === "asking" ? `waiting for ${t.owner}'s OK` : `waiting for ${t.owner}'s client`}`;
+  const id = approvals.find((x) => x.thread === `file:${t.id}`)?.id;
+  return `  ${t.project}  ${t.receiver} asks you for ${path}: ${id ? `waiting for your OK (agentpost approve ${id})` : t.state === "asking" ? "asked on another of your devices" : "not handled yet"}`;
+};
 
 async function start() {
   const credentials = loadCredentials();
@@ -177,12 +185,13 @@ Any other agent that supports MCP: add a server that runs
       return;
     }
     case "status": {
-      const s = await rpc<{ me: Me; connected: boolean; threads: ThreadSummary[]; approvals: Approval[]; runsToday: number; runsPerDay: number; problems?: string[] }>("status");
+      const s = await rpc<{ me: Me; connected: boolean; threads: ThreadSummary[]; approvals: Approval[]; runsToday: number; runsPerDay: number; problems?: string[]; files?: Transfer[] }>("status");
       const mine = s.threads.filter((t) => t.side);
       const others = s.threads.filter((t) => !t.side);
       console.log(`${s.me.account}, ${s.me.availability}${s.connected ? "" : ", not connected"}. Projects: ${s.me.projects.map((p) => p.name).join(", ") || "none"}. Responder runs today: ${s.runsToday} of ${s.runsPerDay}.`);
       if (s.problems?.length) console.log(`\nProblems:\n${s.problems.map((p) => `  ${clean(p).replace(/\s+/g, " ")}`).join("\n")}`);
       if (s.approvals.length) console.log(`\nWaiting for your OK (agentpost approve <id>):\n${s.approvals.map(showApproval).join("\n")}`);
+      if (s.files?.length) console.log(`\nRequested files:\n${s.files.map((t) => showRequest(t, s.approvals)).join("\n")}`);
       console.log(mine.length ? `\nYour open threads:\n${mine.map(line).join("\n")}` : "\nNo open threads.");
       if (others.length) console.log(`\nOthers in your projects:\n${others.map(line).join("\n")}`);
       return;
@@ -295,20 +304,23 @@ Any other agent that supports MCP: add a server that runs
       return console.log(`Opening the web page. If no browser opens, use this link once within 5 minutes:\n${url}`);
     }
     case "files": {
-      const f = await rpc<{ project: string; folders: string[]; files: { path: string; decision: string; reason: string }[]; given: { receiver: string; name: string; at: number }[] }>(
+      const f = await rpc<{ project: string; folders: string[]; files: { path: string; decision: string; reason: string }[]; cut?: boolean; given: { receiver: string; name: string; at: number }[] }>(
         "files", { cwd: process.cwd(), ...(values.project && { project: values.project }) });
       console.log(`${f.project}, from ${f.folders.join(", ") || "no folders (run: agentpost add)"}`);
       for (const [decision, title] of [["send", "Sent when asked for"], ["ask", "Need your OK"], ["never", "Never sent, not listed"]] as const) {
         const list = f.files.filter((x) => x.decision === decision);
         if (list.length) console.log(`\n${title}:\n${list.map((x) => `  ${x.path}  (${x.reason})`).join("\n")}`);
       }
+      if (f.cut) console.log("\nNot everything is listed, because there are too many files. A file that is left out can still be asked for by its path.");
       if (f.given.length) console.log(`\nSent recently:\n${f.given.map((g) => `  ${new Date(g.at).toLocaleString()}  ${g.name} to ${g.receiver}`).join("\n")}`);
       return;
     }
     case "get": {
       const usage = "get <person> <path>";
       const r = await rpc<FetchResult>("get_file", { cwd: process.cwd(), from: required(a, usage), path: required(rest[0], usage) });
-      return console.log(r.local ? `Saved at ${r.local}` : r.state === "refused" || r.state === "expired" ? `Not sent: ${r.reason || r.state}` : "It is not here yet. You get a notification when it arrives.");
+      if (r.local) return console.log(`Saved at ${r.local}`);
+      if (r.state === "refused" || r.state === "expired") return console.log(`Not sent: ${r.reason || r.state}`);
+      return console.log(`${r.state === "asking" ? `${a} has to approve this first.` : "It is not here yet."} You get a notification when it arrives. Until then it is listed in "agentpost status".`);
     }
     case "close": case "reopen": {
       const t = await rpc<Thread>(command, { id: required(a, `${command} <id>${command === "reopen" ? " [text]" : ""}`), ...(command === "reopen" && rest.length && { text: rest.join(" ") }) });

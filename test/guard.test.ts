@@ -79,6 +79,35 @@ describe("commands", () => {
     expect(output("git show HEAD:src/a.ts")).toBe("code\n");
     expect(output("git blame src/a.ts")).toContain("code");
   });
+  it("does not follow renames while printing, which could reach a secret file", () => {
+    const repo = join(root, "renamed");
+    mkdirSync(repo);
+    const run = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: repo, encoding: "utf8" });
+    const commit = (file: string, text: string) => {
+      writeFileSync(join(repo, file), text);
+      run("add", "-A", "-f");
+      run("commit", "-qm", file);
+    };
+    const filler = "a=1\nb=2\nc=3\nd=4\ne=5\n";
+    run("init", "-q");
+    commit(".env", `${filler}KEY=SECRETVALUE\n`);
+    run("mv", ".env", "config.txt");
+    commit("config.txt", `${filler}KEY=none\n`);
+    // What --follow would print.
+    expect(run("log", "-p", "--follow", "--", "config.txt")).toContain("+KEY=SECRETVALUE");
+    const verdict = (command: string, allow: string[] = []) => judge({ tool: "Bash", input: { command } }, { folder: repo, allow, ask: [] });
+    for (const c of ["git log -p --follow -- config.txt", "git log --follow -p config.txt", "git log --follow -U3 -- config.txt", `git -C ${repo} log --patch --follow -- config.txt`, "git status && git log -p --follow -- config.txt"])
+      expect(verdict(c), c).toMatchObject({ decision: "redirect", reason: expect.stringMatching(/--follow/) });
+    // What it points to runs, and does not show the secret.
+    for (const c of ["git log -p -- config.txt", "git log --follow --name-status -- config.txt"]) {
+      const v = verdict(c);
+      expect(v.decision, c).toBe("allow");
+      const command = String((v as { updatedInput?: { command: string } }).updatedInput?.command ?? c);
+      expect(execSync(command, { cwd: repo, encoding: "utf8" }), c).not.toContain("SECRETVALUE");
+    }
+    expect(verdict("git log -p --follow -- config.txt", ["git log **"]).decision).toBe("allow");
+    expect(verdict("git log -p --follow -- .env").decision).toBe("ask");
+  });
   it("sizes, but only of this folder", () => {
     for (const c of ["du", "du -sh", `du -sh ${folder}`, `du -d 1 -h ${folder}`, "du -h -d1 src", "du --max-depth=1 .", "du -sh -- src", "du -sh src && git status"])
       expect(bash(c), c).toBe("allow");

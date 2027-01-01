@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { ProfileBody, type Availability, type Me, type MoveInput, type SendInput, type Thread, type ThreadSummary } from "../shared/api.ts";
 import type { Adapter, RunRequest, RunResult } from "./adapters/adapter.ts";
 import { buildCommand, describeParameter, runAction } from "./actions.ts";
-import { configReader, forProject, git, inside, projectOf, repoName, sameRepo, trustIn, type Config } from "./config.ts";
+import { configReader, forProject, git, inside, projectOf, projectSource, repoName, sameName, sameRepo, trustIn, type Config } from "./config.ts";
 import { exactPatterns, judge, skipSecrets, targetOf, type ToolCall, type Verdict } from "./guard.ts";
 import { Exchange, type Uploaded } from "./exchange.ts";
 import { listShared } from "./files.ts";
@@ -984,13 +984,26 @@ export class Daemon {
   }
 
   private async projectFor(cwd: string): Promise<string> {
-    const project = projectOf(cwd, this.o.config());
-    if (project) return project;
+    const named = projectSource(cwd, this.o.config());
+    if (named) return this.hubName(named.project, named.file);
     const { projects } = await this.o.hub.me();
     if (projects.length === 1) return projects[0]!.name;
     throw new Error(
       projects.length === 0 ? "You are not in any project yet. Ask an admin to add you."
         : `This folder belongs to no project. Add a .agentpost.toml with: project = "${projects[0]!.name}"  (yours: ${projects.map((x) => x.name).join(", ")})`);
+  }
+
+  /**
+   * The hub ignores case, and what is kept here under a project's name uses the hub's spelling. The hub does not say
+   * whether a project exists, so a mistake in the name is explained here, from the projects the owner is in.
+   */
+  private async hubName(project: string, file: string): Promise<string> {
+    // Without a connection, what stays on this machine still works.
+    const me = await this.o.hub.me().catch((e) => { if (e instanceof HubRefusal) throw e; });
+    if (!me) return project;
+    const found = me.projects.find((p) => sameName(p.name, project));
+    if (found) return found.name;
+    throw new Error(`You are not in a project called "${project}". The name comes from ${file}. Your projects: ${me.projects.map((p) => p.name).join(", ") || "none yet"}.`);
   }
 
   private branchOf(cwd: string): string {
@@ -1088,8 +1101,8 @@ export class Daemon {
   private async sharing(cwd: string, name?: string) {
     const project = name ?? (await this.projectFor(cwd));
     const { files } = forProject(this.o.config(), project);
-    const list = await listShared(files);
-    return { project, folders: files.folders, files: list, given: this.o.state.givenSince(0).filter((g) => g.project === project).slice(0, 20) };
+    const { files: list, cut } = await listShared(files);
+    return { project, folders: files.folders, files: list, cut, given: this.o.state.givenSince(0).filter((g) => sameName(g.project, project)).slice(0, 20) };
   }
 
   private async send(p: { cwd: string; run?: string; to?: string; work?: number; kind: "question" | "request" | "note"; text: string; files?: string[]; action?: SendInput["action"]; force?: boolean; by?: "agent" | "human"; wait?: number }, reply: Reply) {
@@ -1215,9 +1228,9 @@ export class Daemon {
 
   /** Called by a hook at the start of a turn in the owner's own session. */
   private async nextTurn(p: { cwd: string; session: string; prompt: string }, reply: Reply): Promise<string> {
-    const config = this.o.config();
-    const project = projectOf(p.cwd, config);
-    if (!project) return "";
+    const named = projectSource(p.cwd, this.o.config());
+    if (!named) return "";
+    const project = await this.hubName(named.project, named.file);
     const prompt = p.prompt.replace(/\s+/g, " ").trim().slice(0, 200);
     this.o.state.addBreadcrumb(
       { session: p.session, project, folder: p.cwd, branch: git(p.cwd, "branch", "--show-current"), prompt: findSecret(p.prompt) ? "(hidden: contains a secret)" : prompt },
@@ -1239,7 +1252,10 @@ export class Daemon {
     const midnight = new Date(this.o.now()).setHours(0, 0, 0, 0);
     await this.checkNotify();
     this.checkOffers(me);
+    // Asked for by you or from you. The hub shows a request to these two only.
+    const files = (await this.o.hub.transfers()).filter((t) => t.state === "requested" || t.state === "asking");
     return {
+      files,
       problems: [...this.problems.values()],
       me, connected: this.connected, threads: threads.flat(), approvals: this.o.state.pending(),
       runsToday: this.o.state.runsSince(midnight), runsPerDay: this.o.config().runs_per_day,
@@ -1292,7 +1308,7 @@ export class Daemon {
 /** The other side's agent still has the next move, so an answer may come soon. */
 const stillRunning = (t: ThreadSummary) => t.state.status === "open" && t.state.waiting.on === "agent" && t.state.waiting.side !== t.side;
 /** Approvals for files have no thread behind them. */
-const isThread = (a: Approval) => a.tool !== "get_file" && a.tool !== "attach";
+export const isThread = (a: Approval) => a.tool !== "get_file" && a.tool !== "attach";
 const filesIn = (c: ToolCall): string[] =>
   /^mcp__agentpost__(send|respond)$/.test(c.tool) && Array.isArray(c.input.files) ? c.input.files.map(String) : [];
 /** The adapters are named after their commands. */

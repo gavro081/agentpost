@@ -2,9 +2,10 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { RunRequest } from "../src/client/adapters/adapter.ts";
-import { addFolder, loadConfig } from "../src/client/config.ts";
+import { addFolder, loadConfig, forProject } from "../src/client/config.ts";
 import type { Daemon, GuardAnswer } from "../src/client/daemon.ts";
 import { checkAddress } from "../src/client/hub.ts";
+import { State } from "../src/client/state.ts";
 import type { Thread } from "../src/shared/api.ts";
 import { admin, ask, person, read, root, settled, until, useHub, wants, type Script } from "./support.ts";
 
@@ -490,6 +491,19 @@ describe("settings", () => {
     expect(readFileSync(file, "utf8")).toContain("# mine\nruns_per_day = 5 # few\n");
     expect(loadConfig().projects.shop!.folders).toHaveLength(2);
     expect(loadConfig().projects["my app"]!.folders).toHaveLength(1);
+  });
+  it("ignores case in project names, and refuses two tables for one project", () => {
+    const file = join(process.env.AGENTPOST_HOME!, "config.toml");
+    mkdirSync(process.env.AGENTPOST_HOME!);
+    writeFileSync(file, '[projects.shop]\ncan_help_with = ["staging"]\n');
+    expect(forProject(loadConfig(), "Shop").helps).toEqual(["staging"]);
+    addFolder("Shop", root);
+    expect(Object.keys(loadConfig().projects)).toEqual(["shop"]);
+    writeFileSync(file, "[projects.shop]\n[projects.Shop]\n");
+    expect(() => loadConfig()).toThrow(/"shop" and "Shop" are the same project/);
+    const state = new State(":memory:");
+    state.addAlways("shop", "make test");
+    expect(state.removeAlways("SHOP", "make test")).toBe(true);
   });
   it("only sends tokens over https, or to this machine", () => {
     expect(() => checkAddress("http://hub.example.com")).toThrow(/https/);

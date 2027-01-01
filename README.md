@@ -54,7 +54,7 @@ cd ~/code/shop && agentpost add      # your responder may answer from here
 agentpost setup                      # how to connect Claude Code, Codex or another agent
 ```
 
-Add a `.agentpost.toml` containing `project = "shop"` to the repository, so agents know which project it belongs to.
+Add a `.agentpost.toml` containing `project = "shop"` to the repository, so agents know which project it belongs to. Case does not matter in the name.
 
 Then ask your agent something like "ask ben why the staging cache is off".
 
@@ -75,7 +75,7 @@ agentpost service install      # undo with: agentpost service remove
 
 | Command | |
 |---|---|
-| `agentpost status` | Open threads and approvals |
+| `agentpost status` | Open threads, approvals and requested files |
 | `agentpost approve 3` | Allow a waiting command once |
 | `agentpost approve 3 --always "kubectl logs * -n staging"` | Allow this kind of command from now on |
 | `agentpost approve 3 --thread` | Allow this and other commands until the question is answered |

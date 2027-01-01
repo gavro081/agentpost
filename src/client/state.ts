@@ -236,7 +236,7 @@ export class State {
     return this.all("SELECT * FROM always ORDER BY project, pattern") as never;
   }
   removeAlways(project: string, pattern: string): boolean {
-    return this.run("DELETE FROM always WHERE project = ? AND pattern = ?", project, pattern).changes === 1;
+    return this.run("DELETE FROM always WHERE project = ? COLLATE NOCASE AND pattern = ?", project, pattern).changes > 0;
   }
 
   // ---- what your own sessions have seen ----

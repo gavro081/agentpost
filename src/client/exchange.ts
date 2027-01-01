@@ -3,16 +3,14 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { SharedName, Transfer } from "../shared/api.ts";
-import { forProject, home, inside, repoName, trustIn, type Config } from "./config.ts";
-import { judgeFile, listShared, locate, readForSending } from "./files.ts";
+import { forProject, home, inside, repoName, sameName, trustIn, type Config } from "./config.ts";
+import { MAX_NAMES, judgeFile, listShared, locate, readForSending } from "./files.ts";
 import { HubRefusal, type HubClient } from "./hub.ts";
 import type { Reply } from "./local.ts";
 import type { State } from "./state.ts";
 
 const DRIFT_MS = 30 * 24 * 60 * 60 * 1000;
 const SETTLED_MS = 60_000;
-/** What the hub accepts per project. */
-const MAX_PUBLISHED = 5000;
 type Given = ReturnType<State["givenSince"]>[number];
 export const sha256 = (data: Buffer) => createHash("sha256").update(data).digest("hex");
 const waitingOnOwner = (t: Transfer) => t.state === "requested" || t.state === "asking";
@@ -237,7 +235,8 @@ export class Exchange {
     for (const project of projects) await this.o.step(`file names of ${project}`, () => this.publishNames(project));
     const due = new Map<string, Given[]>();
     for (const g of this.o.state.givenSince(this.o.now() - DRIFT_MS)) {
-      if (!projects.includes(g.project)) continue;
+      // Saved by an older version in the spelling of `.agentpost.toml`.
+      if (!projects.some((p) => sameName(p, g.project))) continue;
       await this.o.step(`changes of ${g.path}`, async () => {
         if (!this.hasDrifted(g)) return;
         const key = `${g.project}\0${g.receiver}`;
@@ -247,12 +246,12 @@ export class Exchange {
     for (const files of due.values()) await this.o.step(`change notice for ${files[0]!.receiver} in ${files[0]!.project}`, () => this.tellDrift(files));
   }
   private async publishNames(project: string) {
-    const names = (await listShared(forProject(this.o.config(), project).files))
+    const { files, cut } = await listShared(forProject(this.o.config(), project).files);
+    const names = files
       .filter((f) => f.decision !== "never").map(({ path, size, changed, ask }) => ({ path, size, changed, ask }));
-    if (names.length > MAX_PUBLISHED) this.o.log(`${project}: only the first ${MAX_PUBLISHED} of ${names.length} file names are published`);
-    names.splice(MAX_PUBLISHED);
     const text = JSON.stringify(names);
     if (this.o.state.isPublished(project, this.o.hub.signIn, text)) return;
+    if (cut && names.length === MAX_NAMES) this.o.log(`${project}: only the first ${MAX_NAMES} file names are published`);
     await this.o.hub.publishNames(project, names);
     this.o.state.setPublished(project, this.o.hub.signIn, text);
   }

@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { listFolder, locate, readForSending, type FileRules } from "../src/client/files.ts";
+import { listFolder, listShared, locate, readForSending, type FileRules } from "../src/client/files.ts";
 
 const root = mkdtempSync(join(tmpdir(), "agentpost-files-"));
 const folder = join(root, "shop");
@@ -49,6 +49,22 @@ describe("files", () => {
     expect(by).toMatchObject({ "local/app.json": "send", ".env": "ask", "server.pem": "never" });
     expect(Object.keys(by).some((p) => p.includes("node_modules") || p === "src/a.ts")).toBe(false);
   });
+  it("applies the rules before the limit, and says when names are left out", async () => {
+    const many = join(root, "many");
+    mkdirSync(join(many, "gen"), { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: many });
+    writeFileSync(join(many, ".gitignore"), "gen/\n");
+    const add = (name: string) => writeFileSync(join(many, "gen", name), "x");
+    for (let i = 0; i < 2100; i++) add(`a${i}.pem`);
+    for (let i = 0; i < 5000; i++) add(`f${i}.json`);
+    const list = async () => {
+      const { files, cut } = await listShared(rules({ folders: [many], never: ["*.pem"] }));
+      return [files.filter((f) => f.decision !== "never").length, cut];
+    };
+    expect(await list()).toEqual([5000, false]);
+    add("z.json");
+    expect(await list()).toEqual([5000, true]);
+  }, 30_000);
   it("explains missing files and folders", async () => {
     await expect(decide("nope.txt")).rejects.toThrow(/no such file/);
     await expect(decide("local")).rejects.toThrow(/not a file/);

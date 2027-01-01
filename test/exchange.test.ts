@@ -1,10 +1,14 @@
+import { execFile } from "node:child_process";
 import { mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
 import type { GuardAnswer } from "../src/client/daemon.ts";
 import { receivedPath, type FetchResult } from "../src/client/exchange.ts";
+import { serveLocal } from "../src/client/local.ts";
+import { cliCommand } from "../src/client/self.ts";
 import type { SharedName } from "../src/shared/api.ts";
-import { ask, person, read, settled, until, useHub, type Person } from "./support.ts";
+import { admin, ask, person, read, settled, until, useHub, type Person } from "./support.ts";
 
 useHub();
 
@@ -59,6 +63,46 @@ describe("fetching files", () => {
     expect((await get(ana, ".env", 0.3)).state).toBe("asking");
     await ben.daemon.handle("approve", { id: ben.state.pending()[0]!.id, approve: false });
     await until(async () => /did not send ".env"/.test(await turn(ana)));
+  });
+  it("the command line says that an OK is needed, and status lists the request on both sides", async () => {
+    const [ana, ben] = await pair();
+    admin.createAccount("cat");
+    admin.addMember("shop", "cat");
+    const cat = await person("cat");
+    ana.config.wait_seconds = 0.5;
+    const cli = async (p: Person, ...args: string[]) => {
+      const server = await serveLocal(p.daemon.handle);
+      try {
+        const [command, ...rest] = cliCommand(...args);
+        return (await promisify(execFile)(command!, rest, { cwd: p.folder })).stdout;
+      } finally {
+        server.closeAllConnections();
+        await new Promise((done) => server.close(done));
+      }
+    };
+    expect(await cli(ana, "get", "ben", ".env")).toContain("ben has to approve this first.");
+    const { id } = await until(() => ben.state.pending()[0]);
+    expect(await cli(ana, "status")).toContain("shop  you asked ben for .env: waiting for ben's OK");
+    const owner = await cli(ben, "status");
+    expect(owner).toContain(`shop  ana asks you for .env: waiting for your OK (agentpost approve ${id})`);
+    expect(owner).toContain(`${id}  for ana in shop\n`);
+    expect(owner).not.toContain("thread file");
+    expect(await cli(cat, "status")).not.toContain(".env");
+    await ben.daemon.handle("approve", { id, approve: false });
+    await until(async () => !(await cli(ana, "status")).includes(".env"));
+  }, 30_000);
+  it("the spelling of the project name does not matter, and a wrong name is explained", async () => {
+    const [ana, ben] = await pair();
+    writeFileSync(join(ana.folder, ".agentpost.toml"), 'project = "Shop"\n');
+    ben.config = { ...ben.config, projects: { SHOP: ben.config.projects.shop! } };
+    expect(await shared(ana, ben, "app")).toMatchObject([{ path: "local/app.json" }]);
+    expect(await get(ana, ".env", 0.3)).toMatchObject({ state: "asking" });
+    const a = await until(() => ben.state.pending()[0]);
+    await ben.daemon.handle("approve", { id: a.id, approve: true });
+    // Told in a later turn, although it is saved under the hub's spelling.
+    await until(async () => (await turn(ana)).includes(".env"));
+    writeFileSync(join(ana.folder, ".agentpost.toml"), 'project = "shpo"\n');
+    await expect(get(ana, ".env")).rejects.toThrow(`You are not in a project called "shpo". The name comes from ${join(ana.folder, ".agentpost.toml")}. Your projects: shop.`);
   });
   it("never means never, and missing files are explained", async () => {
     const [ana, ben] = await pair();
