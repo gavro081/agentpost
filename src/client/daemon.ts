@@ -12,7 +12,7 @@ import { Exchange, type Uploaded } from "./exchange.ts";
 import { listShared } from "./files.ts";
 import { HubRefusal, type HubClient } from "./hub.ts";
 import type { Ping } from "./discord.ts";
-import type { Notify } from "./notify.ts";
+import { MISSING, type Notify } from "./notify.ts";
 import {
   JUDGE_SYSTEM, NO_CALLS_LEFT, WAITING, answerPrompt, continuePrompt, decidedPrompt, describeFirstEdit, describeOverlap, describeReceived, describeThread, judgePrompt, systemPrompt,
 } from "./prompts.ts";
@@ -93,6 +93,8 @@ export class Daemon {
   private readonly folderQueue = new Map<string, Promise<void>>();
   private readonly waiters = new Map<string, Set<(t: Thread) => void>>();
   private readonly told = new Set<string>();
+  /** What the owner has to fix, shown in `status`. It stays on this machine. */
+  private readonly problems = new Map<string, string>();
   private readonly retryAt = new Map<string, number>();
   private readonly guardProof = new Map<string, { version: string; result: Promise<string | undefined> }>();
   /** Unknown until the hub has told us, and then nobody is started. */
@@ -116,6 +118,7 @@ export class Daemon {
   /** Runs until `stop`. */
   async run() {
     this.o.state.dropLostApprovals();
+    void this.checkNotify().catch(() => {});
     const timer = setInterval(() => void this.checkAll(), CHECK_MS);
     let wait = 1000;
     // Event numbers only mean something for one hub and account.
@@ -283,13 +286,28 @@ export class Daemon {
   private tellOnce(key: string, title: string, body: string, thread?: { id: string; project: string }) {
     if (this.told.has(key)) return;
     this.told.add(key);
-    this.o.log(`notify: ${title}`);
+    this.o.log(`notify: ${title}${this.problems.has("notify") ? " (desktop notifications are failing)" : ""}`);
     const approval = key.startsWith("approval:") && this.o.state.approval(Number(key.slice("approval:".length)));
     if (approval) void this.chat?.ask(approval).catch(this.chatFailed);
     // Built from our own ids: the text above is someone else's and could name another approval.
     const ping = approval ? { project: approval.project, command: `agentpost approve ${approval.id}` } : thread && { project: thread.project, command: `agentpost thread ${short(thread.id)}` };
     if (ping) void this.o.ping({ title, ...ping }).catch((e: Error) => this.o.log(`ping: ${e.message}`));
-    if (this.o.config().notifications) this.o.notify(title, body.slice(0, 300));
+    if (this.o.config().notifications) this.o.notify(title, body.slice(0, 300), (problem) => this.setProblem("notify", problem));
+  }
+  /** Keeps or clears a problem, and logs it when it is new. */
+  private setProblem(key: string, text?: string) {
+    if (this.problems.get(key) === text) return;
+    if (!text) return void this.problems.delete(key);
+    this.problems.set(key, text);
+    this.o.log(`problem: ${text}`);
+  }
+  /** So that a missing program shows up before the first notification is lost. */
+  private async checkNotify() {
+    if (!this.o.config().notifications) return this.setProblem("notify");
+    if (!this.o.notify.check) return;
+    const problem = await this.o.notify.check();
+    // Finding the program does not show that a notification which failed would work now.
+    if (problem || this.problems.get("notify") === MISSING) this.setProblem("notify", problem);
   }
   private chatFailed = (e: Error) => this.o.log(`chat: ${e.message}`);
   private other = (t: ThreadSummary) => (t.side === "sender" ? t.to : t.from);
@@ -539,7 +557,12 @@ export class Daemon {
   /** Before any real run, checks that a call is really stopped, and refused when the guard is broken. */
   private async proveGuard(adapter: Adapter): Promise<string | undefined> {
     // Agents update themselves while this program keeps running.
-    const version = await adapter.version();
+    let version: string;
+    try {
+      version = await adapter.version();
+    } catch (e) {
+      return this.guardProblem(adapter, cannotRun(adapter, e));
+    }
     let proof = this.guardProof.get(adapter.name);
     if (proof?.version !== version) {
       proof = { version, result: this.testGuard(adapter, version).catch((e) => `The guard test failed: ${(e as Error).message}`) };
@@ -547,6 +570,13 @@ export class Daemon {
     }
     const problem = await proof!.result;
     if (problem && this.guardProof.get(adapter.name) === proof) this.guardProof.delete(adapter.name);
+    return this.guardProblem(adapter, problem);
+  }
+  private guardProblem(adapter: Adapter, problem: string | undefined) {
+    const key = `guard:${adapter.name}`;
+    // If it breaks again after working, the owner is told again.
+    if (!problem && this.problems.has(key)) for (const k of this.told) if (k.startsWith("guard:")) this.told.delete(k);
+    this.setProblem(key, problem && `Responders are switched off. ${problem}`);
     return problem;
   }
   private async testGuard(adapter: Adapter, version: string): Promise<string | undefined> {
@@ -807,6 +837,11 @@ export class Daemon {
       case "files": return this.sharing(p.cwd, p.project);
       case "next_turn": return this.nextTurn(p);
       case "status": return this.status();
+      // Asked here, because it is the client's PATH that counts.
+      case "check_agent": {
+        const adapter = this.adapterFor(p.project);
+        return adapter.version().then(() => undefined, (e) => cannotRun(adapter, e));
+      }
       case "approve": return this.approve(p);
       case "close": return this.o.hub.close((await this.findThread(p.id)).id);
       case "reopen": return this.o.hub.reopen((await this.findThread(p.id)).id);
@@ -1051,7 +1086,9 @@ export class Daemon {
     const me = await this.o.hub.me();
     const threads = await Promise.all(me.projects.map((p) => this.o.hub.threads(p.name)));
     const midnight = new Date(this.o.now()).setHours(0, 0, 0, 0);
+    await this.checkNotify();
     return {
+      problems: [...this.problems.values()],
       me, connected: this.connected, threads: threads.flat(), approvals: this.o.state.pending(),
       runsToday: this.o.state.runsSince(midnight), runsPerDay: this.o.config().runs_per_day,
     };
@@ -1087,6 +1124,11 @@ const stillRunning = (t: ThreadSummary) => t.state.status === "open" && t.state.
 const isThread = (a: Approval) => a.tool !== "get_file" && a.tool !== "attach";
 const filesIn = (c: ToolCall): string[] =>
   /^mcp__agentpost__(send|respond)$/.test(c.tool) && Array.isArray(c.input.files) ? c.input.files.map(String) : [];
+/** The adapters are named after their commands. */
+const cannotRun = (adapter: Adapter, e: unknown) => {
+  const { code, message } = e as NodeJS.ErrnoException;
+  return code === "ENOENT" ? `${adapter.name} was not found on the client's PATH.` : `${adapter.name} could not be run: ${message.slice(0, 200)}`;
+};
 const lastText = (t: Thread) => t.messages.at(-1)?.text ?? t.text;
 export const short = (id: string) => id.slice(0, 8);
 /** The name and values come from the sender, so they are quoted. */

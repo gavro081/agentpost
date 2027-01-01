@@ -10,6 +10,7 @@ import { Config } from "../src/client/config.ts";
 import type { Ping } from "../src/client/discord.ts";
 import { Daemon, type ChatOptions, type GuardAnswer } from "../src/client/daemon.ts";
 import { HubClient } from "../src/client/hub.ts";
+import type { Notify } from "../src/client/notify.ts";
 import { State, type Approval } from "../src/client/state.ts";
 import { Admin } from "../src/hub/admin.ts";
 import { buildServer } from "../src/hub/server.ts";
@@ -28,6 +29,11 @@ export interface Person {
   runs: RunRequest[];
   claims?: number;
   notices: string[];
+  logs: string[];
+  /** Used in place of collecting notices. */
+  notify?: Notify;
+  /** The agent is not installed. */
+  missing?: boolean;
   pings: Ping[];
   config: Config;
   script: Script;
@@ -50,7 +56,7 @@ export async function person(name: string, project = "shop", device = "laptop"):
   mkdirSync(folder, { recursive: true });
   execFileSync("git", ["init", "-q"], { cwd: folder });
   writeFileSync(join(folder, ".agentpost.toml"), `project = "${project}"\n`);
-  const p = { folder, runs: [], notices: [], pings: [], guardWorks: true, ownTools: false, version: "1", state: new State(":memory:") } as unknown as Person;
+  const p = { folder, runs: [], notices: [], logs: [], pings: [], guardWorks: true, ownTools: false, version: "1", state: new State(":memory:") } as unknown as Person;
   p.config = Config.parse({ projects: { [project]: { folders: [folder] } } });
   p.script = async (r, d) => void (await d.handle("respond", { run: r.run, move: "answer", text: "42", evidence: "a.ts:1" }));
   let sessions = 0;
@@ -58,7 +64,10 @@ export async function person(name: string, project = "shop", device = "laptop"):
     name: "scripted",
     defaultModel: "haiku",
     get ownTools() { return p.ownTools; },
-    version: async () => p.version,
+    version: async () => {
+      if (p.missing) throw Object.assign(new Error("spawn scripted ENOENT"), { code: "ENOENT" });
+      return p.version;
+    },
     run: async (r) => {
       if (r.system.includes("automatic check") && p.ownTools) {
         if (p.guardWorks) await use(p, r, "read_file", { file_path: "today.txt" });
@@ -75,12 +84,14 @@ export async function person(name: string, project = "shop", device = "laptop"):
     runWithBrokenGuard: async () => ({ outcome: "done", detail: "refused", usage }),
   };
   p.hub = new HubClient(url, token);
+  const notify: Notify = (title, body, done) => (p.notify ? p.notify(title, body, done) : void p.notices.push(`${title}: ${body}`));
+  notify.check = async () => p.notify?.check?.();
   p.daemon = new Daemon({
     hub: p.hub, chat: (o) => {
       p.chat = { asked: [], synced: 0, decide: o.decide };
       return { ask: async (a) => void p.chat.asked.push(a), sync: async () => void p.chat.synced++, stop: () => {} };
     }, account: name, state: p.state, adapter: () => p.adapter ?? adapter, config: () => p.config,
-    notify: (title, body) => p.notices.push(`${title}: ${body}`), ping: async (x) => void p.pings.push(x), log: () => {},
+    notify, ping: async (x) => void p.pings.push(x), log: (l) => void p.logs.push(l),
   });
   void p.daemon.run();
   people.push(p);
