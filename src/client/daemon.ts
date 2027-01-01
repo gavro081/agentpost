@@ -26,6 +26,8 @@ import { closeWorkspace, hasWorkspace, openWorkspace, type Workspace } from "./w
 const CHECK_MS = 60_000;
 const RUN_LIMIT_MS = 15 * 60_000;
 const BREADCRUMB_MS = 12 * 60 * 60 * 1000;
+/** Approved calls that may come back after a restart: looking twice changes nothing, and the hub takes one answer per turn. */
+const REPEATABLE = new Set(["Read", "Grep", "Glob", OWN_TOOLS.respond]);
 
 interface ActiveRun {
   thread: Thread;
@@ -663,9 +665,10 @@ export class Daemon {
     const saved = JSON.parse(this.o.state.get(key) ?? "{}") as { id?: number; prompt?: string };
     if (saved.id === a.id)
       return { prompt: saved.prompt ?? decidedPrompt(what, true, "(The client was stopped while this ran, so it may or may not have finished. It was not started again.)") };
+    // Before the guard, which marks the approval as used.
+    if (signal.aborted) return { prompt: "", finished: true };
     const g = await this.guard({ run, call: a.call, tool: a.tool, input: a.input });
     if (g.decision !== "allow") return { prompt: decidedPrompt(what, false, g.reason) };
-    if (signal.aborted) return { prompt: "", finished: true };
     this.o.state.set(key, JSON.stringify({ id: a.id }));
     const r = await this.carryOutTool(run, active, a.tool, g.updatedInput ?? a.input, signal).catch((e) => ({ text: `It failed: ${(e as Error).message}` }));
     if ("value" in r && a.tool === OWN_TOOLS.respond) return { prompt: "", finished: true };
@@ -686,7 +689,12 @@ export class Daemon {
     if (known && known.status !== "pending") {
       // What runs must be exactly what the owner saw.
       if (known.tool !== p.tool || JSON.stringify(known.input) !== input) return { decision: "deny", reason: "This differs from the call that was approved." };
-      if (known.status === "approved") {
+      if (known.status === "used" && !REPEATABLE.has(p.tool))
+        return { decision: "deny", reason: "The owner approved this and it was started, but the run was interrupted, so it may or may not have finished. It was not started again. Say so in your answer, and do not run it again yourself." };
+      if (known.status === "approved" || known.status === "used") {
+        // A run that is being stopped must not use up the approval.
+        if (active.signal.aborted) return { decision: "deny", reason: "This run was stopped." };
+        this.o.state.useApproval(known.id);
         // Approving a search elsewhere does not mean printing the secrets found there.
         const skip = p.tool === "Grep" && !looksSecretPath(targetOf(p.input.path, folder));
         return { decision: "allow", reason: "approved by the owner", ...(skip && { updatedInput: skipSecrets(p.input) }) };
@@ -973,19 +981,21 @@ export class Daemon {
     const active = p.run ? this.runs.get(p.run) : undefined;
     if (p.run && !active) throw new Error("This run is not known to agentpost.");
     const project = active?.project ?? (await this.projectFor(p.cwd));
-    if (p.kind === "question" && !p.force && !active && p.by !== "human") {
-      const similar = (await this.o.hub.search(project, p.text)).filter((t) => isSimilar(t.text, p.text)).slice(0, 3);
-      // The very same question to the same person is handled by the hub.
-      if (similar.length && !similar.some((t) => duplicateKey(t.text) === duplicateKey(p.text) && t.to === (p.to ?? t.to) && t.side === "sender")) return { similar };
-    }
     const work = p.work === undefined ? undefined : (await this.o.hub.work(project)).find((w) => w.id === p.work);
     if (p.work !== undefined && !work) throw new Error("There is no such work item. Use list_work.");
+    const repo = work?.repo ?? repoName(active?.folder ?? p.cwd);
+    if (p.kind === "question" && !p.force && !active && p.by !== "human") {
+      const similar = (await this.o.hub.search(project, p.text)).filter((t) => isSimilar(t.text, p.text)).slice(0, 3);
+      // The very same question to the same person, about the same repo and work item, is handled by the hub.
+      if (similar.length && !similar.some((t) => duplicateKey(t.text) === duplicateKey(p.text) && t.to === (p.to ?? t.to) && t.side === "sender"
+        && t.repo === repo && t.work?.id === p.work)) return { similar };
+    }
     let to = work?.person ?? p.to;
     if (!to) throw new Error("Who is it for? Set `to`, or `work` for the owner of a work item.");
     if (p.files?.length) to = await this.o.hub.whoIs(project, to);
     const { ids: files, sent } = await this.attach(p.files, active?.folder ?? p.cwd, project, to, active ? "agent" : (p.by ?? "agent"), active !== undefined);
     const body: SendInput = {
-      to, kind: p.kind, text: p.text, files, ...(work && { work: work.id }), repo: work?.repo ?? repoName(active?.folder ?? p.cwd), by: active ? "agent" : (p.by ?? "agent"),
+      to, kind: p.kind, text: p.text, files, ...(work && { work: work.id }), repo, by: active ? "agent" : (p.by ?? "agent"),
       ...(p.force && { force: true }), ...(p.action && { action: p.action }), ...(active && { parent: active.thread.id }),
     };
     const { thread, duplicate } = await this.o.hub.send(project, body);

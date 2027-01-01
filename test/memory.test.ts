@@ -1,4 +1,8 @@
+import { execFileSync } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { describeSimilar } from "../src/client/prompts.ts";
 import type { Thread } from "../src/shared/api.ts";
 import { isSimilar } from "../src/shared/rules.ts";
 import { admin, ask, person, until, useHub, wants } from "./support.ts";
@@ -16,6 +20,20 @@ describe("past answers", () => {
     expect(ana.runs).toHaveLength(0);
     expect((await ask(ben, "ana", similar, { force: true })).thread.status).toBe("answered");
     expect((await ask(ana, "ben", first)).duplicate).toBe(true);
+  });
+  it("the same question about another repo shows the earlier answer instead of returning it as asked", async () => {
+    const [ana] = [await person("ana"), await person("ben")];
+    await ask(ana, "ben", first);
+    const web = join(ana.folder, "..", "web");
+    mkdirSync(web);
+    execFileSync("git", ["init", "-q"], { cwd: web });
+    writeFileSync(join(web, ".agentpost.toml"), `project = "shop"\n`);
+    const r = (await ask(ana, "ben", first, { cwd: web })) as unknown as { similar: Thread[] };
+    expect(describeSimilar(r.similar, Date.now())).toContain("repo shop");
+    const forced = await ask(ana, "ben", first, { cwd: web, force: true });
+    expect(forced.thread.repo).toBe("web");
+    // Now this repo has its own answer.
+    expect(await ask(ana, "ben", first, { cwd: web })).toMatchObject({ duplicate: true, thread: { id: forced.thread.id } });
   });
   it("search stays inside the project and survives odd input", async () => {
     admin.createProject("other");
