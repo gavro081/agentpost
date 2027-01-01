@@ -41,6 +41,9 @@ export const MoveBody = z.strictObject({
   by: by.default("agent"),
 });
 
+/** What was wrong, for whoever continues. Older clients send no body. */
+export const ReopenBody = z.strictObject({ text: optional });
+
 export const Activity = z.enum(["idle", "working", "waiting for approval"]);
 export const ActivityBody = z.strictObject({ activity: Activity });
 export const Availability = z.enum(["available", "hold", "notify"]);
