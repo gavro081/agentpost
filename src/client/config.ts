@@ -11,7 +11,7 @@ export const paths = () => {
   const dir = home();
   return {
     dir, config: join(dir, "config.toml"), credentials: join(dir, "credentials.json"),
-    state: join(dir, "state.sqlite"), socket: join(dir, "daemon.sock"), log: join(dir, "daemon.log"),
+    state: join(dir, "state.sqlite"), socket: join(dir, "daemon.sock"), log: join(dir, "daemon.log"), lock: join(dir, "client.lock"),
   };
 };
 export function ensureHome() {

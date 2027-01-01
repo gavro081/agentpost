@@ -14,7 +14,7 @@ import { checkDiscord, discordFile, helloDiscord, pingDiscord, saveDiscord } fro
 import type { FetchResult } from "./exchange.ts";
 import { runHook } from "./hooks.ts";
 import { HubClient, checkAddress, login } from "./hub.ts";
-import { AlreadyRunning, NotRunning, callDaemon, ensureDaemon, serveLocal, stopDaemon } from "./local.ts";
+import { AlreadyRunning, NotRunning, callDaemon, claimClient, ensureDaemon, serveLocal, stopDaemon } from "./local.ts";
 import { serveMcp } from "./mcp.ts";
 import { desktopNotify } from "./notify.ts";
 import { describeWork } from "./prompts.ts";
@@ -86,18 +86,19 @@ const showApproval = (x: Approval) =>
 async function start() {
   const credentials = loadCredentials();
   loadConfig(); // report mistakes in the settings right away
-  ensureHome();
+  const failed = (e: Error) => {
+    console.error(e.message);
+    // Not a failure, or a service would try again and again. Without the exit, a Slack connection would keep this one alive.
+    process.exit(e instanceof AlreadyRunning ? 0 : 1);
+  };
+  await claimClient().catch(failed);
   const state = new State(paths().state);
   const slack = loadSlack();
   const daemon = new Daemon({
     hub: new HubClient(credentials.hub, credentials.token), account: credentials.account, state, adapter: (agent) => ({ claude, codex: codexAdapter, opencode: opencodeAdapter })[agent]!, notify: desktopNotify, ping: pingDiscord,
     ...(slack && { chat: (o) => new Slack({ ...o, settings: slack }) }),
   });
-  const server = await serveLocal(daemon.handle).catch((e: Error) => {
-    console.error(e.message);
-    // Not a failure, or a service would try again and again. Without the exit, a Slack connection would keep this one alive.
-    process.exit(e instanceof AlreadyRunning ? 0 : 1);
-  });
+  const server = await serveLocal(daemon.handle).catch(failed);
   const stop = async () => {
     server.close();
     server.closeAllConnections();

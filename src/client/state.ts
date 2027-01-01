@@ -80,10 +80,13 @@ export class State {
   private readonly db: DatabaseSync;
   constructor(path: string) {
     this.db = new DatabaseSync(path);
-    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
-    const version = Number(this.one("PRAGMA user_version")!.user_version);
-    for (const sql of MIGRATIONS.slice(version)) this.db.exec(`BEGIN; ${sql} COMMIT;`);
-    this.db.exec(`PRAGMA user_version = ${MIGRATIONS.length}`);
+    this.db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;");
+    const version = () => Number(this.one("PRAGMA user_version")!.user_version);
+    if (version() >= MIGRATIONS.length) return;
+    // All or nothing. The version is read again inside, because another process may have just done this.
+    this.db.exec("BEGIN IMMEDIATE");
+    for (const sql of MIGRATIONS.slice(version())) this.db.exec(sql);
+    this.db.exec(`PRAGMA user_version = ${MIGRATIONS.length}; COMMIT;`);
   }
   private one(sql: string, ...a: SQLInputValue[]): Record<string, any> | undefined {
     return this.db.prepare(sql).get(...a);
@@ -141,7 +144,7 @@ export class State {
   usageSince(time: number): { sender: string; model: string; runs: number; input: number; cached: number; output: number }[] {
     return this.all(
       `SELECT sender, model, sum(resumed = 0) AS runs, coalesce(sum(input), 0) AS input, coalesce(sum(cached), 0) AS cached, coalesce(sum(output), 0) AS output
-       FROM runs WHERE started >= ? GROUP BY sender, model ORDER BY input + output DESC`, time) as never;
+       FROM runs WHERE started >= ? GROUP BY sender, model ORDER BY total(input) + total(output) DESC`, time) as never;
   }
 
   // ---- the owner's notes ----

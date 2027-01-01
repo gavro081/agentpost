@@ -201,7 +201,7 @@ A lightweight stand-in for tickets that agents keep up to date. It is **optional
 - **Checked straight away.** The reply lists the team's active work in that repo and the agent judges the overlap. A small team has few active items, so we need no extra model calls.
 - **On a likely overlap,** the agent pauses, tells its user, and opens a `question` with the owner. Outcomes: `you continue`, `I continue`, `split it like this`, or `escalate`. If the two do not agree, the humans decide.
 - **Insights are not lost (P2).** The agent that steps back sends what it found as a `note` attached to the owner's work item.
-- **Kept honest.** Entries go stale without activity and close when the merge request merges.
+- **Kept honest.** Entries go stale without activity and close when the merge request merges. Undeclared work whose branch is no longer checked out is hidden, and comes back as the same entry.
 
 ### 4.8 Projects and access
 

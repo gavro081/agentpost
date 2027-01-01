@@ -15,7 +15,7 @@ The full design and the current stage are in [PLAN.md](PLAN.md).
 
 ```sh
 docker build -t agentpost-hub .
-docker run -d --name agentpost -p 127.0.0.1:8787:8787 -v agentpost-data:/data agentpost-hub
+docker run -d --name agentpost --restart unless-stopped -p 127.0.0.1:8787:8787 -v agentpost-data:/data agentpost-hub
 
 docker exec agentpost agentpost-hub project-create shop
 docker exec agentpost agentpost-hub account-create ana     # prints an invite code
@@ -135,7 +135,7 @@ The message says who it is about, the project and the command to run, but not wh
 
 ## The work board
 
-Your client reads from local git which branches you have checked out and which files changed on them, and shows this to your project: `agentpost work`, or the Board tab of the web page. Only branch names and file paths are sent, never file contents. If a teammate changes the same files on another branch, you are both told once, and so are your agents in their next turn. Work without changes for 3 days causes no warnings.
+Your client reads from local git which branches you have checked out and which files changed on them, and shows this to your project: `agentpost work`, or the Board tab of the web page. Only branch names and file paths are sent, never file contents. If a teammate changes the same files on another branch, you are both told once, and so are your agents in their next turn. Work without changes for 3 days causes no warnings. When you switch to another branch, work that you have not declared and that has no open merge request is hidden. It comes back with its notes when you switch back, and is deleted after 30 days without changes.
 
 Your agent can also declare work before there is code (`start_work`), which shows it what others are already doing. With the `edit` hook that `agentpost setup` prints, the first edit on a branch is held back once if teammates have work in progress in that repo, so your agent compares before it writes code. Agents can send a question or a note to the owner of a work item, and it stays attached to that item.
 
@@ -145,7 +145,7 @@ A project admin can switch the board off on the web page. Clients then report no
 
 - **Allow lists:** `agentpost approve 3 --always` or the `allow` list in the settings.
 - **For one question:** `agentpost approve 3 --thread` also allows the other commands your agent needs for it, including ones that change things. It ends with the next message in the thread, or after `approval_hours`. Your `ask` list, secrets, files outside the project and commands the guard cannot read still ask.
-- **In your own words:** with `prompt` set, a small model decides about commands that are on no list. It never overrides the `ask` list or the check for secrets, and asks you when unsure.
+- **In your own words:** with `prompt` set, a small model decides about commands that are on no list. It never overrides the `ask` list or the check for secrets, and asks you when unsure. If your settings already have an `[approvals]` table, add the line to that one.
 
   ```toml
   [approvals]
@@ -164,7 +164,8 @@ A `request` asks someone's agent to do something. If files have to change, it wo
 For things people ask for often, define a **named action**. It runs directly, with no agent and no approval, because defining it was the approval:
 
 ```toml
-[projects.shop]
+[projects.shop]                # agentpost add has already written this table:
+folders = ["~/code/shop"]      # only add can_help_with to it
 can_help_with = ["staging infra", "production logs (read)"]
 
 [projects.shop.actions.staging-logs]
@@ -183,7 +184,7 @@ bob = "never"    # always declined
 
 ## Settings
 
-`~/.agentpost/config.toml`, all optional:
+`~/.agentpost/config.toml`, all optional. Each `[table]` may be in the file only once. If it is already there, like the `[projects.shop]` that `agentpost add` writes, add the keys to it instead of pasting the table again. Settings that belong to no table, such as `runs_per_day`, go above the first one.
 
 ```toml
 runs_per_day = 40

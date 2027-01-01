@@ -174,7 +174,8 @@ export class Store {
       this.db.exec("COMMIT");
       return result;
     } catch (e) {
-      this.db.exec("ROLLBACK");
+      // After some errors, such as a full disk, SQLite has rolled back itself, and saying so would hide the error.
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
       throw e;
     }
   }
