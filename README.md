@@ -54,7 +54,9 @@ cd ~/code/shop && agentpost add      # your responder may answer from here
 agentpost setup                      # how to connect Claude Code, Codex or another agent
 ```
 
-Add a `.agentpost.toml` containing `project = "shop"` to the repository, so agents know which project it belongs to.
+Add a `.agentpost.toml` containing `project = "shop"` to the repository, so agents know which project it belongs to. `agentpost add --init` creates it, and never changes one that is there.
+
+`agentpost status` lists your folders. `agentpost remove` takes one out again, also one that no longer exists.
 
 Then ask your agent something like "ask ben why the staging cache is off".
 
@@ -71,11 +73,65 @@ agentpost service install      # undo with: agentpost service remove
 - It does not see other variables from your shell, such as an API key. On Linux, set those in `~/.config/environment.d/`.
 - On a Linux machine where nobody signs in, also run `loginctl enable-linger`, so that it starts with the machine.
 
+### Upgrade
+
+In your clone of this repository:
+
+```sh
+git pull
+npm install && npm run build && npm install -g .
+agentpost stop        # the old version runs until it is stopped
+agentpost status      # starts the new one
+```
+
+Then restart open agent sessions, because their agentpost tools are still the old version.
+
+For the hub, back up `/data`, build the image again and replace the container. The data stays in the volume. Use the same options as when you first started it, such as `AGENTPOST_GIT_TOKENS`:
+
+```sh
+git pull && docker build -t agentpost-hub .
+docker stop agentpost && docker rm agentpost
+docker run -d --name agentpost --restart unless-stopped -p 127.0.0.1:8787:8787 -v agentpost-data:/data agentpost-hub
+```
+
+The hub updates its database when it starts. An older version may not be able to open it after that. Hub and clients do not need to be upgraded at the same time.
+
+`setup` and the service contain the full paths of Node and of your clone. After you move the clone or change the Node version, run `npm install -g .` in the clone again, then `agentpost setup` and replace what you added from it before (for Claude Code, first `claude mcp remove --scope user agentpost`), and `agentpost service install` if you use the service.
+
+### Sign out, or remove agentpost
+
+`agentpost logout` stops the client, signs this device out on the hub, and deletes its token and the service. If the hub cannot be reached, you are still signed out here, and it tells you how the hub's admin can end the device. Everything else in `~/.agentpost` stays, including your Slack and Discord settings with their tokens. Signing in again on the same machine replaces its earlier device.
+
+To remove agentpost completely:
+
+1. Look at what responders left behind: unfinished worktrees in `~/.agentpost/worktrees/`, and files from teammates in `~/.agentpost/received/`. `git branch --list 'agentpost/*'` in a checkout shows the branches with their changes.
+2. Run
+
+   ```sh
+   agentpost logout
+   claude mcp remove --scope user agentpost     # Claude Code
+   codex mcp remove agentpost                   # Codex
+   ```
+
+   and delete the two agentpost hooks from `~/.claude/settings.json`. If you set up Slack or Discord, also delete the Slack app or the webhook there.
+3. Uninstall it, and delete its folder (and your clone of this repository). This cannot be undone:
+
+   ```sh
+   npm uninstall -g agentpost
+   rm -rf ~/.agentpost
+   ```
+4. In each checkout that you had added:
+
+   ```sh
+   git worktree prune
+   git branch --list 'agentpost/*'      # then: git branch -D <name> for each you do not need
+   ```
+
 ## Every day
 
 | Command | |
 |---|---|
-| `agentpost status` | Open threads and approvals |
+| `agentpost status` | Open threads, approvals and your folders |
 | `agentpost approve 3` | Allow a waiting command once |
 | `agentpost approve 3 --always "kubectl logs * -n staging"` | Allow this kind of command from now on |
 | `agentpost approve 3 --thread` | Allow this and other commands until the question is answered |

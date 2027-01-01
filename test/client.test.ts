@@ -1,8 +1,8 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { RunRequest } from "../src/client/adapters/adapter.ts";
-import { addFolder, loadConfig } from "../src/client/config.ts";
+import { addFolder, loadConfig, removeFolder } from "../src/client/config.ts";
 import type { Daemon, GuardAnswer } from "../src/client/daemon.ts";
 import { checkAddress } from "../src/client/hub.ts";
 import type { Thread } from "../src/shared/api.ts";
@@ -490,6 +490,34 @@ describe("settings", () => {
     expect(readFileSync(file, "utf8")).toContain("# mine\nruns_per_day = 5 # few\n");
     expect(loadConfig().projects.shop!.folders).toHaveLength(2);
     expect(loadConfig().projects["my app"]!.folders).toHaveLength(1);
+  });
+  it("removes folders, also ones that are gone, without touching the rest of the file", () => {
+    const file = join(process.env.AGENTPOST_HOME!, "config.toml");
+    const [one, two, link] = ["one", "two", "link"].map((d) => join(root, d)) as [string, string, string];
+    mkdirSync(process.env.AGENTPOST_HOME!);
+    for (const d of [one, two]) mkdirSync(d);
+    symlinkSync(two, link);
+    const text = (folders: string) => `# mine\n[projects.shop] \n  folders = [${folders}] # not ["/x"]\ncan_help_with = ["a"] # b\n\n[projects."my app"]\nfolders = ['${one}']\n`;
+    writeFileSync(file, text(`'${one}', "${two}",`));
+    expect(removeFolder(join(root, "three"))).toEqual([]);
+    expect(removeFolder(two, "my app")).toEqual([]);
+    expect(readFileSync(file, "utf8")).toBe(text(`'${one}', "${two}",`));
+    expect(removeFolder(link)).toEqual(["shop"]);
+    rmSync(one, { recursive: true });
+    expect(removeFolder(one, "Shop")).toEqual(["shop"]);
+    expect(readFileSync(file, "utf8")).toBe(text(""));
+    expect(removeFolder(one)).toEqual(["my app"]);
+    addFolder("shop", two);
+    expect(readFileSync(file, "utf8")).toBe(text(` "${two}" `).replace(`'${one}'`, ""));
+  });
+  it("does not change a layout it cannot edit safely", () => {
+    const file = join(process.env.AGENTPOST_HOME!, "config.toml");
+    mkdirSync(process.env.AGENTPOST_HOME!);
+    for (const text of ['[projects.shop]\nfolders = [\n  "/a", # mine\n  "/b",\n]\n', 'projects.shop.folders = ["/a"]\n', '[projects]\nshop = { folders = ["/a"] }\n']) {
+      writeFileSync(file, text);
+      expect(() => removeFolder("/a")).toThrow(/Remove \/a from the folders of shop in .* by hand/);
+      expect(readFileSync(file, "utf8")).toBe(text);
+    }
   });
   it("only sends tokens over https, or to this machine", () => {
     expect(() => checkAddress("http://hub.example.com")).toThrow(/https/);
