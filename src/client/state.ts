@@ -58,8 +58,8 @@ export interface Approval {
   project: string;
   /** What the sender asked for. */
   asked: string;
-  /** used: approved, and handed to the agent to carry out. */
-  status: "pending" | "approved" | "used" | "refused" | "expired";
+  /** used: approved, and handed to the agent to carry out. withdrawn: a new message came first. */
+  status: "pending" | "approved" | "used" | "refused" | "expired" | "withdrawn";
   created: number;
 }
 /** An approval that was also sent to team chat. */
@@ -160,8 +160,9 @@ export class State {
   approvalFor(thread: string, call: string): Approval | undefined {
     return toApproval(this.one("SELECT * FROM approvals WHERE thread = ? AND call = ?", thread, call));
   }
+  /** About a call, not about starting. */
   latestApproval(thread: string): Approval | undefined {
-    return toApproval(this.one("SELECT * FROM approvals WHERE thread = ? ORDER BY id DESC LIMIT 1", thread));
+    return toApproval(this.one("SELECT * FROM approvals WHERE thread = ? AND tool != 'start' ORDER BY id DESC LIMIT 1", thread));
   }
   /** So that the same thing can be asked again. */
   forgetApproval(id: number) {
@@ -185,6 +186,12 @@ export class State {
   /** Written down before the call is handed out, so that one approval never starts it twice. */
   useApproval(id: number) {
     this.run("UPDATE approvals SET status = 'used' WHERE id = ? AND status = 'approved'", id);
+  }
+  /** Ends what was asked or agreed about calls of a thread. Kept, so that these calls are still refused if they come back.
+   * A used one only matters for the tools that may otherwise be used twice. Says whether there was any. */
+  withdrawApprovals(thread: string, repeatable: string[]): boolean {
+    return this.run(`UPDATE approvals SET status = 'withdrawn' WHERE thread = ? AND tool != 'start'
+      AND (status IN ('pending', 'approved') OR (status = 'used' AND tool IN (SELECT value FROM json_each(?))))`, thread, JSON.stringify(repeatable)).changes > 0;
   }
   /** Withdraws what is still pending for a thread, except the call the run is paused at. */
   dropApprovals(thread: string, except = "") {

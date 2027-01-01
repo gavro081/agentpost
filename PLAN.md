@@ -133,7 +133,7 @@ Each person lists what they can help with, such as "staging infra" or "productio
 
 The list never has to name every infra tool. A forgotten one means an extra question, not an accident. Step 3 is off by default and costs a small model call per unlisted action.
 
-**What an approval looks like.** The call is paused and the owner gets a notification with who asked, why, and the exact command. They can approve once, always allow, or refuse. "Always allow" saves a pattern such as `kubectl logs * -n staging`, because an exact command rarely repeats. Combined commands (`a && b`, pipes) are split and every part has to be allowed. The responder is then resumed. An approval nobody answers expires, and the sender is told.
+**What an approval looks like.** The call is paused and the owner gets a notification with who asked, why, and the exact command. They can approve once, always allow, or refuse. "Always allow" saves a pattern such as `kubectl logs * -n staging`, because an exact command rarely repeats. Combined commands (`a && b`, pipes) are split and every part has to be allowed. The responder is then resumed. If the teammate writes again before that, the approval no longer counts: the responder continues with the new message, and has to ask again. An approval nobody answers expires, and the sender is told.
 
 **Different trust per teammate.** An owner can set "ask me about everything" or "never" for a particular person.
 

@@ -26,9 +26,11 @@ import { closeWorkspace, hasWorkspace, openWorkspace, type Workspace } from "./w
 
 const CHECK_MS = 60_000;
 const RUN_LIMIT_MS = 15 * 60_000;
+/** Agents are given up on after 4 seconds. `agentpost stop` waits 15 for all of it. */
+const STOP_LIMIT_MS = 8000;
 const BREADCRUMB_MS = 12 * 60 * 60 * 1000;
 /** Approved calls that may come back after a restart: looking twice changes nothing, and the hub takes one answer per turn. */
-const REPEATABLE = new Set(["Read", "Grep", "Glob", OWN_TOOLS.respond]);
+const REPEATABLE = new Set<string>(["Read", "Grep", "Glob", OWN_TOOLS.respond!]);
 
 interface ActiveRun {
   thread: Thread;
@@ -159,7 +161,10 @@ export class Daemon {
     this.stopping.abort();
     this.chat?.stop();
     for (const c of this.busy.values()) c.abort();
-    await Promise.allSettled(this.folderQueue.values());
+    // Whatever still hangs must not keep the client from ending.
+    const ended = new AbortController();
+    await Promise.race([Promise.allSettled(this.folderQueue.values()), sleep(STOP_LIMIT_MS, ended.signal)]);
+    ended.abort();
   }
 
   /** Looks at everything that is open. Covers missed events, restarts, daily caps and expired approvals. */
@@ -319,6 +324,7 @@ export class Daemon {
 
   private maybeRespond(t: Thread) {
     if (this.busy.has(t.id) || this.stopping.signal.aborted) return;
+    const movedOn = this.movedOn(t);
     if (this.o.state.pending().some((a) => a.thread === t.id)) return void this.renew(t.id, "waiting for approval");
     if ((this.retryAt.get(t.id) ?? 0) > this.o.now()) return;
     const key = `${t.id}:${t.messages.length}`;
@@ -338,13 +344,24 @@ export class Daemon {
     }
     if (t.action) return this.inFolder("", t.id, (cancelled) => this.runAction(t, cancelled));
     const session = this.o.state.session(t.id);
-    if (!session?.paused && this.capReached()) return;
+    if ((!session?.paused || movedOn) && this.capReached()) return;
     const { folders } = forProject(config, t.project);
     const folder = session?.folder ?? folders.find((f) => repoName(f) === t.repo) ?? folders[0];
     if (!folder)
       return this.tellOnce(key, `Question from ${t.from}`, `No folder is set for ${t.project}, so nobody can answer. Run in your checkout: agentpost add .`);
 
     this.inFolder(folder, t.id, (cancelled) => this.respond(t.id, folder, cancelled));
+  }
+
+  /**
+   * Whether there are messages that a paused run has not seen. What the owner was asked, or agreed to, did not take
+   * them into account, so that ends here. The run continues with the messages, and can make the call again.
+   */
+  private movedOn(t: Thread): boolean {
+    const session = this.o.state.session(t.id);
+    if (!session?.paused || session.handled >= t.messages.length) return false;
+    if (this.o.state.withdrawApprovals(t.id, [...REPEATABLE])) void this.chat?.sync().catch(this.chatFailed);
+    return true;
   }
 
   /** One piece of work at a time per folder; the others queue. Without a folder it starts right away. */
@@ -457,8 +474,8 @@ export class Daemon {
     const { responder } = config;
     const session = this.sessionOf(id, adapter.name);
     const model = responder.model || adapter.defaultModel;
-    // With our tools, new messages go first. The agent can make the call again.
-    const afterApproval = session?.paused === true && !(adapter.ownTools && session.handled < t.messages.length);
+    const movedOn = this.movedOn(t);
+    const afterApproval = session?.paused === true && !movedOn;
     // Things may have changed while this was queued.
     if (this.availability !== "available" || (!afterApproval && this.capReached())) return;
 
@@ -486,7 +503,7 @@ export class Daemon {
         ...(session && { session: session.session }),
         ...(decided && { prompt: decided.prompt }),
         ...(!afterApproval && {
-          prompt: session ? continuePrompt(t, session.handled) : answerPrompt(t, folder, git(folder, "branch", "--show-current"), this.o.state.breadcrumbs(t.project, started - BREADCRUMB_MS), this.usefulNotes(t)),
+          prompt: session ? continuePrompt(t, session.handled, movedOn && this.o.state.latestApproval(id)?.status === "withdrawn") : answerPrompt(t, folder, git(folder, "branch", "--show-current"), this.o.state.breadcrumbs(t.project, started - BREADCRUMB_MS), this.usefulNotes(t)),
         }),
     };
     // What was approved can be the answer itself, and then there is nothing left to do.
@@ -650,8 +667,9 @@ export class Daemon {
   }
   /** The thread may have been closed while the guard was deciding. */
   private stillRuns(run: string, active: ActiveRun) {
-    if (this.runs.get(run) !== active || active.signal.aborted || this.stopping.signal.aborted) throw new Error("This run was stopped.");
+    if (this.stopped(run, active)) throw new Error("This run was stopped.");
   }
+  private stopped = (run: string, active: ActiveRun) => this.runs.get(run) !== active || active.signal.aborted || this.stopping.signal.aborted;
   private async carryOutTool(run: string, active: ActiveRun, tool: string, input: Record<string, unknown>, signal: AbortSignal): Promise<{ text: string } | { value: unknown }> {
     if (tool === OWN_TOOLS.respond) return { value: await this.move({ ...(input as unknown as MoveInput), run }) };
     if (tool === OWN_TOOLS.send) return { value: await this.handle("send", { ...input, cwd: active.folder, run }) };
@@ -684,6 +702,9 @@ export class Daemon {
       active.test.asked = true;
       return { decision: "defer", reason: "guard test" };
     }
+    // It must not start anything, or use up an approval.
+    const refused: GuardAnswer = { decision: "deny", reason: "This run was stopped." };
+    if (this.stopped(p.run, active)) return refused;
     const { thread, folder, project } = active;
     const input = JSON.stringify(p.input);
     const known = this.o.state.approvalFor(thread.id, p.call);
@@ -693,19 +714,19 @@ export class Daemon {
       if (known.status === "used" && !REPEATABLE.has(p.tool))
         return { decision: "deny", reason: "The owner approved this and it was started, but the run was interrupted, so it may or may not have finished. It was not started again. Say so in your answer, and do not run it again yourself." };
       if (known.status === "approved" || known.status === "used") {
-        // A run that is being stopped must not use up the approval.
-        if (active.signal.aborted) return { decision: "deny", reason: "This run was stopped." };
         this.o.state.useApproval(known.id);
         // Approving a search elsewhere does not mean printing the secrets found there.
         const skip = p.tool === "Grep" && !looksSecretPath(targetOf(p.input.path, folder));
         return { decision: "allow", reason: "approved by the owner", ...(skip && { updatedInput: skipSecrets(p.input) }) };
       }
+      if (known.status === "withdrawn") return { decision: "deny", reason: "This was not run, because a new message came first. Read that, and make the call again if it is still right." };
       return { decision: "deny", reason: known.status === "expired" ? "The owner did not answer in time." : "The owner refused this action." };
     }
     const lists = forProject(this.o.config(), project);
     // Whoever needs an OK for everything does not benefit from what is allowed for others.
     const allowed = trustIn(this.o.config(), thread.from) === "normal" ? [...lists.allow, ...this.o.state.always(project)] : [];
     const attached = await this.attachments(p, active);
+    if (this.stopped(p.run, active)) return refused;
     if (attached.problem) return { decision: "deny", reason: attached.problem };
     const readable = thread.messages.flatMap((m) => m.files ?? []).flatMap((f) => f.local ?? []);
     const verdict: Verdict = attached.ask ?? judge(p, {
@@ -715,26 +736,26 @@ export class Daemon {
     });
     if (verdict.decision === "redirect") return { decision: "deny", reason: verdict.reason };
     if (verdict.decision === "allow") return verdict;
-    if (verdict.unlisted && !known && !active.signal.aborted && this.o.state.isThreadAllowed(thread.id, thread.messages.length, this.o.now())) {
+    if (verdict.unlisted && !known && this.o.state.isThreadAllowed(thread.id, thread.messages.length, this.o.now())) {
       this.o.log(`allowed for thread ${short(thread.id)}: ${describeCall(p).slice(0, 200)}`);
       return { decision: "allow", reason: "the owner allowed this for the whole thread" };
     }
-    if (verdict.unlisted && !known && trustIn(this.o.config(), thread.from) === "normal" && (await this.promptAllows(p, thread, lists)))
-      return { decision: "allow", reason: "allowed by the owner's approval prompt" };
-    if (this.runs.get(p.run) !== active || active.signal.aborted) return { decision: "deny", reason: "This run was stopped." };
+    const allows = verdict.unlisted && !known && trustIn(this.o.config(), thread.from) === "normal" && (await this.promptAllows(p, thread, lists, active.signal));
+    if (this.stopped(p.run, active)) return refused;
+    if (allows) return { decision: "allow", reason: "allowed by the owner's approval prompt" };
     if (!known) this.o.state.addApproval(thread, p.call, p, verdict.reason, this.o.now());
     return { decision: "defer", reason: verdict.reason };
   }
 
   /** Step 3 of the guard: a small model applies the owner's own words. Any doubt or failure means asking. */
-  private async promptAllows(p: ToolCall, t: Thread, { prompt, promptModel }: { prompt: string; promptModel: string }): Promise<boolean> {
+  private async promptAllows(p: ToolCall, t: Thread, { prompt, promptModel }: { prompt: string; promptModel: string }, signal: AbortSignal): Promise<boolean> {
     const adapter = this.adapterFor(t.project);
     const model = promptModel || adapter.defaultModel;
     if (!prompt.trim() || !adapter.ask) return false;
     const started = this.o.now();
     try {
       const { text, usage } = await adapter.ask({
-        system: JUDGE_SYSTEM, prompt: judgePrompt(prompt, describeCall(p), randomUUID()), model, signal: AbortSignal.timeout(40_000),
+        system: JUDGE_SYSTEM, prompt: judgePrompt(prompt, describeCall(p), randomUUID()), model, signal: AbortSignal.any([signal, AbortSignal.timeout(40_000)]),
       });
       const run = /^\W*RUN\W*$/.test(text);
       // Counted for the usage overview, but not as a responder run.
@@ -1144,6 +1165,7 @@ export class Daemon {
   private async approve(p: { id: number; approve: boolean; always?: boolean | string; thread?: boolean }) {
     const a = this.o.state.approval(p.id);
     if (!a) throw new Error(`There is no approval ${p.id}.`);
+    if (a.status === "withdrawn") throw new Error(`Approval ${p.id} was withdrawn, because ${a.sender} wrote again. You are asked again if it is still needed.`);
     if (a.status !== "pending") throw new Error(`Approval ${p.id} was already ${a.status}.`);
     if (p.thread && (!p.approve || p.always || !isThread(a))) throw new Error("--thread only goes with approving a question or request, without --always.");
     if (p.always && a.tool === "start") throw new Error("To stop being asked about this person, change `trust` in config.toml.");

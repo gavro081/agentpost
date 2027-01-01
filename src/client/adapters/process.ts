@@ -1,8 +1,8 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 
-/** Starts an agent so that everything it started is stopped with it, also behind a wrapper script. */
-export function startAgent(command: string, args: string[], o: { cwd: string; env: NodeJS.ProcessEnv; signal: AbortSignal; input: string }): { child: ChildProcessWithoutNullStreams; stop: () => void } {
-  const child = spawn(command, args, { cwd: o.cwd, env: o.env, stdio: ["pipe", "pipe", "pipe"], detached: true });
+/** Starts an agent so that everything it started is stopped with it, also behind a wrapper script. Without `input` it gets no stdin at all. */
+export function startAgent(command: string, args: string[], o: { cwd: string; env: NodeJS.ProcessEnv; signal: AbortSignal; input?: string }): { child: ChildProcessWithoutNullStreams; stop: () => void } {
+  const child = spawn(command, args, { cwd: o.cwd, env: o.env, stdio: [o.input === undefined ? "ignore" : "pipe", "pipe", "pipe"], detached: true }) as ChildProcessWithoutNullStreams;
   const kill = (signal: NodeJS.Signals) => {
     try {
       if (child.pid) process.kill(-child.pid, signal);
@@ -21,6 +21,6 @@ export function startAgent(command: string, args: string[], o: { cwd: string; en
     o.signal.removeEventListener("abort", stop);
     timers.forEach(clearTimeout);
   });
-  child.stdin.on("error", () => {}).end(o.input);
+  if (o.input !== undefined) child.stdin.on("error", () => {}).end(o.input);
   return { child, stop };
 }

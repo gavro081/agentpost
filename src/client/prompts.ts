@@ -68,9 +68,10 @@ export const NO_CALLS_LEFT = "You have used all tool calls for this message. Cal
 export const decidedPrompt = (call: string, allowed: boolean, text: string) =>
   `${allowed ? `The owner approved: ${call}\nIt has been run for you. The result:\n${text}` : `Not allowed: ${call}\n${text}\nDo not try another way to do the same. Answer without it, or decline.`}\n\nContinue, and call \`respond\` once.`;
 
-/** `handled` messages were already shown to this conversation. */
-export const continuePrompt = (t: Thread, handled: number) =>
+/** `handled` messages were already shown to this conversation. `withdrawn`: it stopped at a call that is not allowed any more. */
+export const continuePrompt = (t: Thread, handled: number, withdrawn = false) =>
   `${t.messages.map((_, i) => i).slice(Math.min(handled, t.messages.length - 1)).map((i) => quote(t, i)).join("\n")}\n\n${
+    withdrawn ? "The call that waited for approval was not run, because this came first. Make it again if it is still right.\n" : ""}${
     t.messages.at(-1)!.move === "accept" ? "They accepted your counter-proposal. Carry it out, then call `respond` with the result." : "Continue, and call `respond` once."}`;
 
 export const describeReceived = (f: { owner: string; path: string; local: string | null; reason: string }) =>
