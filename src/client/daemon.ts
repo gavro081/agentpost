@@ -12,6 +12,7 @@ import { Exchange, type Uploaded } from "./exchange.ts";
 import { listShared } from "./files.ts";
 import { HubRefusal, type HubClient } from "./hub.ts";
 import type { Ping } from "./discord.ts";
+import type { Reply } from "./local.ts";
 import { MISSING, type Notify } from "./notify.ts";
 import {
   JUDGE_SYSTEM, NO_CALLS_LEFT, WAITING, answerPrompt, continuePrompt, decidedPrompt, describeFirstEdit, describeOverlap, describeReceived, describeThread, judgePrompt, systemPrompt,
@@ -93,7 +94,8 @@ export class Daemon {
   /** Threads that are queued or running here. */
   private readonly busy = new Map<string, AbortController>();
   private readonly folderQueue = new Map<string, Promise<void>>();
-  private readonly waiters = new Map<string, Set<(t: Thread) => void>>();
+  /** Each says whether its caller gets this state of the thread. */
+  private readonly waiters = new Map<string, Set<(t: Thread) => boolean>>();
   private readonly told = new Set<string>();
   /** What the owner has to fix, shown in `status`. It stays on this machine. */
   private readonly problems = new Map<string, string>();
@@ -206,11 +208,11 @@ export class Daemon {
         if (!this.o.state.wasShown(o.id, o.updatedAt))
           this.tellOnce(`${o.id}:${o.updatedAt}`, `${o.theirs.person} changes the same files`, `${o.paths.slice(0, 5).join(", ")}\n${o.theirs.branch}${o.theirs.goal ? `: ${o.theirs.goal}` : ""}`);
   }
-  private async newOverlaps(project: string, repo: string): Promise<string[]> {
+  private async newOverlaps(project: string, repo: string, reply: Reply): Promise<string[]> {
     const { board } = (await this.o.hub.me()).projects.find((p) => p.name.toLowerCase() === project.toLowerCase())?.features ?? {};
     if (!board) return [];
     const fresh = (await this.o.hub.overlaps(project)).filter((o) => o.mine.repo === repo && !this.o.state.wasShown(o.id, o.updatedAt));
-    for (const o of fresh) this.o.state.markShown(o.id, o.updatedAt);
+    this.shown(fresh, reply);
     return fresh.map(describeOverlap);
   }
 
@@ -237,8 +239,7 @@ export class Daemon {
       throw e;
     }
     // An agent that is waiting gets it directly, and stops waiting right here.
-    const waited = this.waiters.has(id);
-    this.waiters.get(id)?.forEach((f) => f(t));
+    const waited = [...(this.waiters.get(id) ?? [])].map((f) => f(t)).includes(true);
     if (t.state.status === "closed") {
       this.forget(id, t.messages.at(-1)!.side !== "receiver");
       if (t.kind === "note" ? t.side === "receiver" : t.side === "sender" && !waited) this.announce(t);
@@ -279,7 +280,7 @@ export class Daemon {
     this.o.state.forgetSession(id);
   }
   private announce(t: Thread) {
-    if (this.waiters.has(t.id) || this.o.state.wasShown(t.id, t.updatedAt)) return;
+    if (this.o.state.wasShown(t.id, t.updatedAt)) return;
     // Old news after a long time offline is not worth a pop-up; it still appears in the next turn.
     if (this.o.now() - t.updatedAt < 24 * 3600 * 1000)
       this.tellOnce(`${t.id}:${t.updatedAt}`, t.kind === "note" ? `Note from ${t.from}` : `${t.to}: ${t.status}`, lastText(t), t.kind === "note" ? undefined : t);
@@ -653,7 +654,7 @@ export class Daemon {
   }
   private async carryOutTool(run: string, active: ActiveRun, tool: string, input: Record<string, unknown>, signal: AbortSignal): Promise<{ text: string } | { value: unknown }> {
     if (tool === OWN_TOOLS.respond) return { value: await this.move({ ...(input as unknown as MoveInput), run }) };
-    if (tool === OWN_TOOLS.send) return { value: await this.send({ ...(input as unknown as Parameters<Daemon["send"]>[0]), cwd: active.folder, run }) };
+    if (tool === OWN_TOOLS.send) return { value: await this.handle("send", { ...input, cwd: active.folder, run }) };
     return { text: await perform(tool, input, active.folder, signal, active.workspace?.path) };
   }
   /** Does what the owner decided about the call a run stopped at, exactly once, and tells the agent. */
@@ -791,10 +792,10 @@ export class Daemon {
   }
 
   /** Adds where attached files were saved on this machine. */
-  private async withFiles(t: Thread): Promise<Thread> {
+  private async withFiles(t: Thread, download = true): Promise<Thread> {
     const incoming = t.messages.filter((m) => m.side !== t.side).flatMap((m) => m.files ?? []);
     if (!incoming.length || !t.side) return t;
-    const local = await this.files.localFiles(incoming.map((f) => f.id));
+    const local = await this.files.localFiles(incoming.map((f) => f.id), download);
     return { ...t, messages: t.messages.map((m) => (m.files ? { ...m, files: m.files.map((f) => ({ ...f, ...(local[f.id] && { local: local[f.id] }) })) } : m)) };
   }
 
@@ -822,28 +823,41 @@ export class Daemon {
 
   // ---- requests from the CLI, tools and hooks ----
 
-  handle = async (method: string, p: any): Promise<unknown> => {
+  /** Without a connection, returning counts as delivered. */
+  handle = async (method: string, p: any, reply?: Reply): Promise<unknown> => {
+    if (reply) return this.carryOutCall(method, p, reply);
+    const after: Reply["after"] = [];
+    let delivered = false;
+    try {
+      const result = await this.carryOutCall(method, p, { gone: new AbortController().signal, after });
+      delivered = true;
+      return result;
+    } finally {
+      for (const f of after) f(delivered);
+    }
+  };
+  private async carryOutCall(method: string, p: any, reply: Reply): Promise<unknown> {
     switch (method) {
       case "ping": return { account: this.o.account, connected: this.connected };
       case "guard": return this.guard(p);
-      case "send": return this.send(p);
+      case "send": return this.send(p, reply);
       case "respond": return this.move(p);
-      case "inbox": return this.inbox(p.cwd);
+      case "inbox": return this.inbox(p.cwd, reply);
       case "search": return this.o.hub.search(await this.projectFor(p.cwd), p.text);
       case "web": return `${this.o.hub.base}/#login=${await this.o.hub.webCode()}`;
       case "start_work": return this.startWork(p);
       case "update_work": return this.updateWork(p);
       case "list_work": return this.o.hub.work(await this.projectFor(p.cwd));
-      case "editing": return this.editing(p);
+      case "editing": return this.editing(p, reply);
       case "features": return this.features(p.cwd);
       case "usage": return this.o.state.usageSince(this.o.now() - p.days * 24 * 3600 * 1000);
       case "remember": return this.remember(p.id);
       case "notes": return this.o.state.notes();
       case "forget_note": return this.o.state.removeNote(p.id);
       case "read_thread": return this.withFiles(await this.findThread(p.id, p.run));
-      case "get_file": return this.getFile(p);
+      case "get_file": return this.getFile(p, reply);
       case "files": return this.sharing(p.cwd, p.project);
-      case "next_turn": return this.nextTurn(p);
+      case "next_turn": return this.nextTurn(p, reply);
       case "status": return this.status();
       // Asked here, because it is the client's PATH that counts.
       case "check_agent": {
@@ -864,7 +878,11 @@ export class Daemon {
       case "stop": setImmediate(() => process.emit("SIGTERM")); return process.pid;
       default: throw new Error(`Unknown method ${method}.`);
     }
-  };
+  }
+  /** Only what reached the caller counts as shown. Showing something twice is better than never. */
+  private shown(items: { id: string; updatedAt: number }[], reply: Reply) {
+    reply.after.push((delivered) => { if (delivered) for (const x of items) this.o.state.markShown(x.id, x.updatedAt); });
+  }
 
   private async projectFor(cwd: string): Promise<string> {
     const project = projectOf(cwd, this.o.config());
@@ -904,7 +922,7 @@ export class Daemon {
    * Called by a hook before an edit in the owner's own session. Once per branch, the first edit of undeclared work
    * is held back if teammates have something in progress in this repo, because afterwards it is too late.
    */
-  private async editing(p: { cwd: string }): Promise<{ hold: boolean; text: string } | undefined> {
+  private async editing(p: { cwd: string }, reply: Reply): Promise<{ hold: boolean; text: string } | undefined> {
     const project = projectOf(p.cwd, this.o.config());
     const branch = git(p.cwd, "branch", "--show-current");
     if (!project || !branch) return undefined;
@@ -914,7 +932,7 @@ export class Daemon {
     const { projects } = await this.o.hub.me();
     if (!projects.find((x) => x.name.toLowerCase() === project.toLowerCase())?.features.board) return undefined;
     const work = (await this.o.hub.work(project)).filter((w) => w.repo === repo);
-    this.o.state.set(key, String(this.o.now()));
+    reply.after.push((delivered) => { if (delivered) this.o.state.set(key, String(this.o.now())); });
     if (work.some((w) => w.person === this.o.account && w.branch === branch && w.goal)) return undefined;
     const others = work.filter((w) => w.person !== this.o.account && w.branch !== branch && !w.stale);
     return { hold: others.length > 0, text: describeFirstEdit(others) };
@@ -961,12 +979,12 @@ export class Daemon {
     return { question: t.text, answer: answer.text };
   }
 
-  private async getFile(p: { cwd: string; from?: string; path?: string; search?: string; reason?: string; wait?: number }) {
+  private async getFile(p: { cwd: string; from?: string; path?: string; search?: string; reason?: string; wait?: number }, reply: Reply) {
     const project = await this.projectFor(p.cwd);
     if (!p.path) return { names: await this.files.find(project, p.from, p.search) };
     if (!p.from) throw new Error("Whose file? Set `from`.");
     this.refuseSecrets(p.reason);
-    return this.files.fetch(project, p.from, p.path, p.reason ?? "", (p.wait ?? this.o.config().wait_seconds) * 1000);
+    return this.files.fetch(project, p.from, p.path, p.reason ?? "", (p.wait ?? this.o.config().wait_seconds) * 1000, reply);
   }
   private async sharing(cwd: string, name?: string) {
     const project = name ?? (await this.projectFor(cwd));
@@ -975,7 +993,7 @@ export class Daemon {
     return { project, folders: files.folders, files: list, given: this.o.state.givenSince(0).filter((g) => g.project === project).slice(0, 20) };
   }
 
-  private async send(p: { cwd: string; run?: string; to?: string; work?: number; kind: "question" | "request" | "note"; text: string; files?: string[]; action?: SendInput["action"]; force?: boolean; by?: "agent" | "human"; wait?: number }) {
+  private async send(p: { cwd: string; run?: string; to?: string; work?: number; kind: "question" | "request" | "note"; text: string; files?: string[]; action?: SendInput["action"]; force?: boolean; by?: "agent" | "human"; wait?: number }, reply: Reply) {
     this.refuseSecrets(p.text);
     // A thread opened by a responder is always linked to the one it is handling, whatever the agent says.
     const active = p.run ? this.runs.get(p.run) : undefined;
@@ -1003,28 +1021,41 @@ export class Daemon {
     if (thread.side === "sender") this.o.state.markSent(thread.id, active?.folder ?? resolve(p.cwd));
     // A responder does not wait: that would hold up everything else in this folder.
     const wait = active ? 0 : (p.wait ?? this.o.config().wait_seconds);
-    const now = p.kind === "note" || !stillRunning(thread) || wait === 0 ? thread : await this.waitFor(thread, wait * 1000);
-    if (!stillRunning(now)) this.o.state.markShown(now.id, now.updatedAt);
+    const now = p.kind === "note" || !stillRunning(thread) || wait === 0 || reply.gone.aborted ? thread : await this.waitFor(thread, wait * 1000, reply);
+    if (!stillRunning(now)) {
+      this.shown([now], reply);
+      // No notification was sent while the caller waited, so one is due if they left. `check` tells about people's turns anyway.
+      if (p.kind !== "note" && (now.state.status === "closed" || now.state.waiting.on === "agent")) reply.after.push((delivered) => { if (!delivered) this.announce(now); });
+    }
     return { thread: await this.withFiles(now), duplicate, waiting: stillRunning(now) };
   }
 
-  private waitFor(thread: Thread, ms: number): Promise<Thread> {
+  private waitFor(thread: Thread, ms: number, reply: Reply): Promise<Thread> {
     return new Promise((resolve) => {
       let latest = thread;
       const set = this.waiters.get(thread.id) ?? new Set();
       this.waiters.set(thread.id, set);
+      const leave = () => {
+        set.delete(onChange);
+        if (set.size === 0 && this.waiters.get(thread.id) === set) this.waiters.delete(thread.id);
+      };
       const done = () => {
         clearTimeout(timer);
-        set.delete(onChange);
-        if (set.size === 0) this.waiters.delete(thread.id);
+        reply.gone.removeEventListener("abort", done);
+        // With an answer on its way to the caller, it stays until that arrived, so nobody is notified meanwhile.
+        if (stillRunning(latest)) leave();
+        else reply.after.push(leave);
         resolve(latest);
       };
       const onChange = (t: Thread) => {
+        if (!stillRunning(latest)) return t.updatedAt <= latest.updatedAt;
         latest = t;
         if (!stillRunning(t)) done();
+        return true;
       };
       const timer = setTimeout(done, ms);
       set.add(onChange);
+      reply.gone.addEventListener("abort", done);
       // It may have been answered before we started to listen.
       void this.o.hub.thread(thread.id).then(onChange, () => {});
     });
@@ -1050,31 +1081,31 @@ export class Daemon {
   }
 
   /** What your own agent should know about: answers, questions back to you, and new notes. */
-  private async news(project: string): Promise<Thread[]> {
+  private async news(project: string, download = true): Promise<Thread[]> {
     const threads = await this.o.hub.threads(project, true);
     const recent = this.o.now() - 7 * 24 * 3600 * 1000;
     const fresh = threads.filter((t) =>
       t.updatedAt > recent && !this.o.state.wasShown(t.id, t.updatedAt) &&
       (t.kind === "note" ? t.side === "receiver" : t.side === "sender" && !stillRunning(t) && this.o.state.sentFrom(t.id) !== undefined));
-    return Promise.all(fresh.map(async (t) => this.withFiles(await this.o.hub.thread(t.id))));
+    return Promise.all(fresh.map(async (t) => this.withFiles(await this.o.hub.thread(t.id), download)));
   }
 
-  private async inbox(cwd: string) {
+  private async inbox(cwd: string, reply: Reply) {
     const project = await this.projectFor(cwd);
     const news = await this.news(project);
     const open = (await this.o.hub.threads(project)).filter((t) => t.side);
-    for (const t of news) this.o.state.markShown(t.id, t.updatedAt);
-    return { account: this.o.account, project, members: await this.o.hub.members(project), news, open, files: this.arrivedFiles(project) };
+    this.shown(news, reply);
+    return { account: this.o.account, project, members: await this.o.hub.members(project), news, open, files: this.arrivedFiles(project, reply) };
   }
 
-  private arrivedFiles(project: string): string[] {
+  private arrivedFiles(project: string, reply: Reply): string[] {
     const files = this.o.state.newReceived(project);
-    for (const f of files) this.o.state.markReceivedShown(f.id);
+    reply.after.push((delivered) => { if (delivered) for (const f of files) this.o.state.markReceivedShown(f.id); });
     return files.map(describeReceived);
   }
 
   /** Called by a hook at the start of a turn in the owner's own session. */
-  private async nextTurn(p: { cwd: string; session: string; prompt: string }): Promise<string> {
+  private async nextTurn(p: { cwd: string; session: string; prompt: string }, reply: Reply): Promise<string> {
     const config = this.o.config();
     const project = projectOf(p.cwd, config);
     if (!project) return "";
@@ -1083,13 +1114,14 @@ export class Daemon {
       { session: p.session, project, folder: p.cwd, branch: git(p.cwd, "branch", "--show-current"), prompt: findSecret(p.prompt) ? "(hidden: contains a secret)" : prompt },
       this.o.now());
     const repo = repoName(p.cwd);
-    const mine = (await this.news(project)).filter((t) => {
+    // The hook has little time, so it does not wait for attachments.
+    const mine = (await this.news(project, false)).filter((t) => {
       if (t.kind === "note") return t.repo === null || t.repo === repo;
       const from = this.o.state.sentFrom(t.id)!;
       return inside(from, resolve(p.cwd)) || inside(resolve(p.cwd), from);
     });
-    for (const t of mine) this.o.state.markShown(t.id, t.updatedAt);
-    return [...mine.map(describeThread), ...this.arrivedFiles(project), ...(await this.newOverlaps(project, repo))].join("\n\n");
+    this.shown(mine, reply);
+    return [...mine.map(describeThread), ...this.arrivedFiles(project, reply), ...(await this.newOverlaps(project, repo, reply))].join("\n\n");
   }
 
   private async status() {

@@ -12,9 +12,9 @@ export async function serveMcp() {
   const run = process.env.AGENTPOST_RUN;
   const cwd = process.env.CLAUDE_PROJECT_DIR ?? process.cwd();
   const server = new McpServer({ name: "agentpost", version: "0.1.0" });
-  const call = async <T>(method: string, params: object = {}, timeout?: number): Promise<T> => {
+  const call = async <T>(method: string, params: object = {}, timeout?: number, signal?: AbortSignal): Promise<T> => {
     if (!run) await ensureDaemon();
-    return callDaemon<T>(method, { cwd, ...(run && { run }), ...params }, timeout);
+    return callDaemon<T>(method, { cwd, ...(run && { run }), ...params }, timeout, undefined, signal);
   };
   // Tools of features that are off are not loaded, which also saves tokens. If the project cannot be
   // reached now, everything loads and the hub refuses what is off.
@@ -41,9 +41,10 @@ export async function serveMcp() {
       files,
       force: z.boolean().optional().describe("Ask again although the same question was already asked, for example because the old answer may be out of date."),
     },
-  }, async (p) => {
+  }, async (p, { signal }) => {
     type Sent = (SendResult & { waiting: boolean }) | { similar: Thread[] };
-    const answer = own ? await guarded<Sent>("send", p) : { value: await call<Sent>("send", p) };
+    // When the user interrupts, this process stays. Hanging up tells the client that nobody sees the answer.
+    const answer = own ? await guarded<Sent>("send", p) : { value: await call<Sent>("send", p, undefined, signal) };
     if ("text" in answer) return reply(answer.text);
     const result = answer.value;
     if ("similar" in result) return reply(describeSimilar(result.similar, Date.now()));
@@ -121,8 +122,8 @@ export async function serveMcp() {
         search: z.string().optional().describe("Words to look for in the list"),
         reason: z.string().optional().describe("Why you need it. Shown if the owner has to approve."),
       },
-    }, async (p) => {
-      const r = await call<{ names: SharedName[] } | FetchResult>("get_file", p);
+    }, async (p, { signal }) => {
+      const r = await call<{ names: SharedName[] } | FetchResult>("get_file", p, undefined, signal);
       if ("names" in r) {
         const lines = r.names.slice(0, 200).map((n) => `${n.owner}: ${n.path} (${n.size} bytes${n.ask ? ", needs their OK" : ""})`);
         return reply(lines.length ? `${lines.join("\n")}${r.names.length > 200 ? `\n${r.names.length - 200} more; narrow it down with search` : ""}` : "No shared files found.");
@@ -166,8 +167,8 @@ export async function serveMcp() {
     server.registerTool("inbox", {
       description: "Teammates in this project, new answers and notes, and open threads.",
       inputSchema: {},
-    }, async () => {
-      const i = await call<{ account: string; project: string; members: Member[]; news: Thread[]; open: ThreadSummary[]; files: string[] }>("inbox");
+    }, async (_, { signal }) => {
+      const i = await call<{ account: string; project: string; members: Member[]; news: Thread[]; open: ThreadSummary[]; files: string[] }>("inbox", {}, undefined, signal);
       return reply([
         `You are the agent of ${i.account} in project ${i.project}.`,
         "Teammates:",

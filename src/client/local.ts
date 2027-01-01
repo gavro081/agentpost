@@ -5,7 +5,14 @@ import { spawn } from "node:child_process";
 import { ensureHome, loadCredentials, paths } from "./config.ts";
 import { cliCommand } from "./self.ts";
 
-export type Handler = (method: string, params: any) => Promise<unknown>;
+/** What a handler can know about the one who called. */
+export interface Reply {
+  /** Aborted when the caller went away before the reply reached it. */
+  gone: AbortSignal;
+  /** Each is called once at the end, and told whether the reply was written to a caller that was still there. */
+  after: ((delivered: boolean) => void)[];
+}
+export type Handler = (method: string, params: any, reply: Reply) => Promise<unknown>;
 
 export class NotRunning extends Error {
   constructor() {
@@ -19,9 +26,9 @@ export class AlreadyRunning extends Error {
   }
 }
 
-export function callDaemon<T = any>(method: string, params: object = {}, timeoutMs = 130_000, socketPath = paths().socket): Promise<T> {
+export function callDaemon<T = any>(method: string, params: object = {}, timeoutMs = 130_000, socketPath = paths().socket, signal?: AbortSignal): Promise<T> {
   return new Promise((resolve, reject) => {
-    const req = request({ socketPath, method: "POST", path: "/", timeout: timeoutMs }, (res) => {
+    const req = request({ socketPath, method: "POST", path: "/", timeout: timeoutMs, ...(signal && { signal }) }, (res) => {
       let body = "";
       res.setEncoding("utf8").on("data", (d) => (body += d)).on("end", () => {
         try {
@@ -49,12 +56,25 @@ export async function serveLocal(handler: Handler): Promise<Server> {
   }
   const server = createServer((req, res) => {
     let body = "";
+    const gone = new AbortController();
+    const after: Reply["after"] = [];
+    const end = (delivered: boolean) => {
+      for (const f of after.splice(0))
+        try { f(delivered); } catch (e) { console.error(`after a reply: ${(e as Error).message}`); }
+    };
+    // "finish" does not come when the write failed. "close" always comes, and last.
+    res.on("finish", () => end(true)).on("close", () => {
+      if (!res.writableFinished) gone.abort();
+      end(false);
+    });
     req.setEncoding("utf8").on("data", (d) => (body += d)).on("end", async () => {
       try {
         const { method, params } = JSON.parse(body);
-        const result = await handler(method, params);
+        const result = await handler(method, params, { gone: gone.signal, after });
+        if (gone.signal.aborted) return end(false);
         res.end(JSON.stringify({ result: result ?? null }));
       } catch (e) {
+        end(false);
         res.statusCode = 400;
         res.end(JSON.stringify({ message: (e as Error).message, code: (e as { code?: string }).code }));
       }

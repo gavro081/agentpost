@@ -28,7 +28,7 @@ ${instructions && `\nInstructions from ${owner}:\n${instructions}`}`.trim();
 const quote = (t: Thread, seq: number) => {
   const m = t.messages[seq]!;
   const extra = [m.reasoning && `Reasoning: ${m.reasoning}`, m.evidence && `Evidence: ${m.evidence}`, m.next && `Next: ${m.next}`,
-    ...(m.files ?? []).map((f) => `Attached file: ${f.name}${f.local ? `, saved at ${f.local}` : " (still on its way)"}`)].filter(Boolean);
+    ...(m.files ?? []).map((f) => `Attached file: ${f.name}${f.local ? `, saved at ${f.local}` : " (still on its way; read_thread says where it is saved)"}`)].filter(Boolean);
   // The message cannot close its own frame.
   return `<message from="${m.author}" type="${m.move === "open" ? t.kind : m.move}">\n${[m.text, ...extra].join("\n").replaceAll("</message", "< /message")}\n</message>`;
 };

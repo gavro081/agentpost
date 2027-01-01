@@ -6,6 +6,7 @@ import type { SharedName, Transfer } from "../shared/api.ts";
 import { forProject, home, inside, repoName, trustIn, type Config } from "./config.ts";
 import { judgeFile, listShared, locate, readForSending } from "./files.ts";
 import { HubRefusal, type HubClient } from "./hub.ts";
+import type { Reply } from "./local.ts";
 import type { State } from "./state.ts";
 
 const DRIFT_MS = 30 * 24 * 60 * 60 * 1000;
@@ -97,36 +98,43 @@ export class Exchange {
     if (!this.waiters.has(t.id)) this.o.tell(`file:${t.id}`, `File from ${t.owner}`, local);
   }
 
-  async fetch(project: string, from: string, path: string, reason: string, waitMs: number): Promise<FetchResult> {
+  async fetch(project: string, from: string, path: string, reason: string, waitMs: number, reply: Reply): Promise<FetchResult> {
     let t = await this.o.hub.requestFile(project, { from, path, reason });
-    if (waitingOnOwner(t) && waitMs > 0) {
+    if (waitingOnOwner(t) && waitMs > 0 && !reply.gone.aborted) {
       const { id } = t;
       await new Promise<void>((done) => {
         const set = this.waiters.get(id) ?? new Set();
         this.waiters.set(id, set);
         const finish = () => {
           clearTimeout(timer);
+          reply.gone.removeEventListener("abort", finish);
           set.delete(finish);
           if (set.size === 0) this.waiters.delete(id);
           done();
         };
         const timer = setTimeout(finish, waitMs);
         set.add(finish);
+        reply.gone.addEventListener("abort", finish);
         // It may have been answered before we started to listen.
         this.check(id).catch(() => {});
       });
       t = await this.o.hub.transfer(id);
     }
     const saved = this.o.state.received(t.id);
-    if (saved) this.o.state.markReceivedShown(t.id);
+    // No notification was sent while the caller waited, so one is due if they left.
+    if (saved)
+      reply.after.push((delivered) => {
+        if (delivered) this.o.state.markReceivedShown(t.id);
+        else if (saved.local) this.o.tell(`file:${t.id}`, `File from ${t.owner}`, saved.local);
+      });
     return { state: t.state, reason: t.reason, ...(saved?.local && { local: saved.local }) };
   }
 
-  /** Makes sure files attached to messages are here, and returns where. */
-  async localFiles(ids: string[]): Promise<Record<string, string>> {
+  /** Returns where files attached to messages were saved, and by default gets the ones that are not here yet. */
+  async localFiles(ids: string[], download = true): Promise<Record<string, string>> {
     const result: Record<string, string> = {};
     for (const id of ids) {
-      if (!this.o.state.received(id)) await this.check(id).catch((e) => this.o.log(`file: ${(e as Error).message}`));
+      if (download && !this.o.state.received(id)) await this.check(id).catch((e) => this.o.log(`file: ${(e as Error).message}`));
       const local = this.o.state.received(id)?.local;
       if (local) result[id] = local;
     }
