@@ -14,12 +14,13 @@ import { checkDiscord, discordFile, helloDiscord, pingDiscord, saveDiscord } fro
 import type { FetchResult } from "./exchange.ts";
 import { runHook } from "./hooks.ts";
 import { HubClient, checkAddress, login } from "./hub.ts";
-import { callDaemon, ensureDaemon, serveLocal } from "./local.ts";
+import { AlreadyRunning, NotRunning, callDaemon, ensureDaemon, serveLocal, stopDaemon } from "./local.ts";
 import { serveMcp } from "./mcp.ts";
 import { desktopNotify } from "./notify.ts";
 import { describeWork } from "./prompts.ts";
 import { Slack, checkSlack, helloSlack, loadSlack, saveSlack, slackFile } from "./slack.ts";
 import { shellCommand } from "./self.ts";
+import { installService, removeService } from "./service.ts";
 import { State, type Approval } from "./state.ts";
 
 const HELP = `agentpost <command>
@@ -28,7 +29,8 @@ Set up
   login <hub address> <invite code>   sign in this machine
   add [folder] [--project <name>]     let your responder answer from this checkout
   setup                               how to connect your coding agent
-  start | stop                        run or stop the client (it starts by itself when needed)
+  start | stop                        run or stop the client (other commands and agent sessions also start it)
+  service install | remove            start the client when you sign in, so that questions do not wait
 
 Day to day
   status                              open threads and approvals
@@ -67,6 +69,14 @@ const rpc = async <T>(method: string, params: object = {}): Promise<T> => {
   await ensureDaemon();
   return callDaemon<T>(method, params);
 };
+/** For settings the client only reads when it starts. Call it after saying that they are saved. */
+async function restart(always = false) {
+  try {
+    if ((await stopDaemon()) || always) await ensureDaemon();
+  } catch (e) {
+    throw new Error(`The settings are saved, but the client could not be started again: ${(e as Error).message}\nTo try again: agentpost start`);
+  }
+}
 /** Text from others must not be able to control the terminal. */
 const clean = (s: string) => s.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "?");
 const line = (t: ThreadSummary) => `  ${short(t.id)}  ${t.project}  ${t.from} → ${t.to}  [${t.status}]  ${clean(t.text).replace(/\s+/g, " ").slice(0, 80)}`;
@@ -83,7 +93,11 @@ async function start() {
     hub: new HubClient(credentials.hub, credentials.token), account: credentials.account, state, adapter: (agent) => ({ claude, codex: codexAdapter, opencode: opencodeAdapter })[agent]!, notify: desktopNotify, ping: pingDiscord,
     ...(slack && { chat: (o) => new Slack({ ...o, settings: slack }) }),
   });
-  const server = await serveLocal(daemon.handle);
+  const server = await serveLocal(daemon.handle).catch((e: Error) => {
+    console.error(e.message);
+    // Not a failure, or a service would try again and again. Without the exit, a Slack connection would keep this one alive.
+    process.exit(e instanceof AlreadyRunning ? 0 : 1);
+  });
   const stop = async () => {
     server.close();
     server.closeAllConnections();
@@ -102,17 +116,25 @@ async function main() {
     case "hook": return runHook(a);
     case "start": return start();
     case "stop": {
-      await callDaemon("stop");
+      if (!(await stopDaemon())) throw new NotRunning();
       return console.log("Stopped.");
+    }
+    case "service": {
+      if (a === "install") {
+        await installService();
+        return console.log("The client is running, and starts again when you sign in.");
+      }
+      if (a !== "remove") throw new Error("Usage: agentpost service install | remove");
+      return console.log(removeService() ? "The client no longer starts when you sign in. If it is running, it keeps running until you stop it." : "There is no service to remove.");
     }
     case "login": {
       const usage = "login <hub address> <invite code>";
       const hub = checkAddress(required(a, usage));
       const { token, account } = await login(hub, required(rest[0], usage), hostname());
       saveCredentials({ hub, token, account });
+      console.log(`Signed in as ${account}.\nNext: run "agentpost add" in a checkout, and "agentpost setup" to connect your agent.`);
       // A running client still uses the old sign-in.
-      await callDaemon("stop").catch(() => {});
-      return console.log(`Signed in as ${account}.\nNext: run "agentpost add" in a checkout, and "agentpost setup" to connect your agent.`);
+      return restart();
     }
     case "add": {
       const folder = a ?? process.cwd();
@@ -245,9 +267,8 @@ Any other agent that supports MCP: add a server that runs
         ensureHome();
         saveSlack(settings);
       }
-      // It reads the settings when it starts.
-      await callDaemon("stop").catch(() => {});
-      return console.log(a === "off" ? "Approvals are no longer sent to Slack. You can delete the Slack app." : "Connected. You should have a message from agentpost in Slack.");
+      console.log(a === "off" ? "Approvals are no longer sent to Slack. You can delete the Slack app." : "Connected. You should have a message from agentpost in Slack.");
+      return restart(a !== "off");
     }
     case "discord": {
       if (a === "off") {

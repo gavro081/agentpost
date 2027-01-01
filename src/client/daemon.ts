@@ -861,7 +861,7 @@ export class Daemon {
       }
       case "tool": return this.useTool(p);
       case "check": return this.checkAll();
-      case "stop": setImmediate(() => process.emit("SIGTERM")); return null;
+      case "stop": setImmediate(() => process.emit("SIGTERM")); return process.pid;
       default: throw new Error(`Unknown method ${method}.`);
     }
   };

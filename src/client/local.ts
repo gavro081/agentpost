@@ -13,6 +13,12 @@ export class NotRunning extends Error {
   }
 }
 
+export class AlreadyRunning extends Error {
+  constructor() {
+    super("The agentpost client is already running.");
+  }
+}
+
 export function callDaemon<T = any>(method: string, params: object = {}, timeoutMs = 130_000, socketPath = paths().socket): Promise<T> {
   return new Promise((resolve, reject) => {
     const req = request({ socketPath, method: "POST", path: "/", timeout: timeoutMs }, (res) => {
@@ -38,7 +44,7 @@ export async function serveLocal(handler: Handler): Promise<Server> {
   const { socket } = paths();
   if (existsSync(socket)) {
     const alive = await callDaemon("ping", {}, 2000).then(() => true, (e) => !(e instanceof NotRunning));
-    if (alive) throw new Error("The agentpost client is already running.");
+    if (alive) throw new AlreadyRunning();
     unlinkSync(socket);
   }
   const server = createServer((req, res) => {
@@ -59,17 +65,34 @@ export async function serveLocal(handler: Handler): Promise<Server> {
   return server;
 }
 
+const alive = () => callDaemon("ping", {}, 2000).then(() => true, (e) => { if (e instanceof NotRunning) return false; throw e; });
+
 /** Starts the client in the background if it is not running yet. */
 export async function ensureDaemon() {
-  const alive = () => callDaemon("ping", {}, 2000).then(() => true, (e) => { if (e instanceof NotRunning) return false; throw e; });
   if (await alive()) return;
   loadCredentials();
   const log = openSync(paths().log, "a", 0o600);
   const [command, ...args] = cliCommand("start");
   spawn(command!, args, { detached: true, stdio: ["ignore", log, log] }).unref();
+  await untilRunning();
+}
+export async function untilRunning() {
   for (let i = 0; i < 50; i++) {
     await new Promise((r) => setTimeout(r, 100));
     if (await alive()) return;
   }
   throw new Error(`The agentpost client did not start. See ${paths().log}`);
+}
+
+/** Waits until the client is really gone, so that the next one does not run next to it. Says whether there was one. */
+export async function stopDaemon(): Promise<boolean> {
+  const pid = await callDaemon<number | null>("stop", {}, 5000).catch((e) => { if (e instanceof NotRunning) return undefined; throw e; });
+  if (pid === undefined) return false;
+  // It closes its socket first and then ends its agents. Clients from before this change do not tell their process number.
+  const there = async () => { try { return pid === null ? await alive() : process.kill(pid, 0); } catch { return false; } };
+  for (let i = 0; i < 150; i++) {
+    if (!(await there())) return true;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error("The agentpost client was told to stop, but is still busy stopping.");
 }
