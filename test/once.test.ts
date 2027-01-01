@@ -4,9 +4,10 @@ import { existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "
 import { basename, dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { Config } from "../src/client/config.ts";
+import type { GuardAnswer } from "../src/client/daemon.ts";
 import type { FetchResult } from "../src/client/exchange.ts";
 import { closeWorkspace, openWorkspace } from "../src/client/workspace.ts";
-import { admin, ask, person, read, root, settled, until, useHub, type Person } from "./support.ts";
+import { admin, ask, person, read, root, settled, until, useHub, wants, type Person, type Script } from "./support.ts";
 
 useHub();
 
@@ -72,6 +73,60 @@ describe("named actions", () => {
       expect(thread.status).toBe("answered");
       expect(JSON.stringify(thread)).not.toContain("hunter2");
     }
+  });
+});
+
+describe("approved calls", () => {
+  /** Carries out one call when it may, and then hangs the first time, as a command does that is still running. */
+  const runs = (tool: string, input: object, hang: boolean): Script => async (r, d) => {
+    const g = (await d.handle("guard", { run: r.run, call: "call-1", tool, input })) as GuardAnswer;
+    if (g.decision === "defer") return { outcome: "paused", pausedAt: "call-1" };
+    if (g.decision === "allow") writeFileSync(join(root, "count"), "x\n", { flag: "a" });
+    if (hang) return new Promise((done) => r.signal.addEventListener("abort", () => done({ outcome: "error" })));
+    await d.handle("respond", { run: r.run, move: "answer", text: g.reason, evidence: "x" });
+  };
+  const interrupted = async (tool: string, input: object) => {
+    const [ana, ben] = [await person("ana"), await person("ben")];
+    ben.script = runs(tool, input, true);
+    const { thread } = await ask(ana, "ben", "restart it", { wait: 0 });
+    const [a] = await until(() => ben.notices.some((n) => n.startsWith("Approve for")) && ben.state.pending());
+    await ben.daemon.handle("approve", { id: a!.id, approve: true });
+    await until(() => count() === 1);
+    await ben.daemon.stop();
+    // The same machine after a restart: the hub still counts the turn as taken by the first sign-in.
+    const again = await person("ben", "shop", "laptop2", ben.state);
+    again.config = ben.config;
+    again.hub.claim = async () => true;
+    again.hub.setActivity = async () => {};
+    again.script = runs(tool, input, false);
+    await until(async () => { await retryNow(again); return (await read(ana, thread.id)).status === "answered"; });
+    return { ana, ben: again, text: (await read(ana, thread.id)).messages.at(-1)!.text };
+  };
+  it("are not started again after the client stopped in the middle, but a new call can be approved", async () => {
+    const command = "kubectl rollout restart deploy/shop";
+    const { ana, ben, text } = await interrupted("Bash", { command });
+    expect(count()).toBe(1);
+    expect(text).toContain("may or may not have finished");
+    ben.script = wants(command);
+    const { thread } = await ask(ana, "ben", "please restart the shop once more", { wait: 0 });
+    const [a] = await until(() => ben.state.pending().length === 1 && ben.notices.some((n) => n.startsWith("Approve for")) && ben.state.pending());
+    await ben.daemon.handle("approve", { id: a!.id, approve: true });
+    await until(async () => { await retryNow(ben); return (await read(ana, thread.id)).status === "answered"; });
+  });
+  it("that only read can be made again", async () => {
+    await interrupted("Read", { file_path: "/etc/hostname" });
+    expect(count()).toBe(2);
+  });
+  it("still run when the plan's limit came before them", async () => {
+    const [ana, ben] = [await person("ana"), await person("ben")];
+    ben.script = wants("kubectl get pods");
+    const { thread } = await ask(ana, "ben", "is it up?", { wait: 0 });
+    const [a] = await until(() => ben.notices.some((n) => n.startsWith("Approve for")) && ben.state.pending());
+    ben.script = async () => ({ outcome: "limit" });
+    await ben.daemon.handle("approve", { id: a!.id, approve: true });
+    await until(() => ben.notices.some((n) => n.includes("usage limit")));
+    ben.script = wants("kubectl get pods");
+    await until(async () => { await retryNow(ben); return (await read(ana, thread.id)).status === "answered"; });
   });
 });
 

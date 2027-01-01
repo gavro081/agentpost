@@ -146,10 +146,14 @@ async function main() {
       addFolder(known.name, folder);
       // So that teammates see its files and branches right away.
       await rpc("check");
-      return console.log(`Your responder can now answer questions about ${project} from ${folder}.`);
+      console.log(`Your responder can now answer questions about ${project} from ${folder}.`);
+      // A client from an older version does not know this, and that is no reason to fail.
+      const problem = await rpc<string | null>("check_agent", { project: known.name }).catch(() => null);
+      if (problem) console.log(`Warning: ${clean(problem)} Questions are not answered until this is fixed.`);
+      return;
     }
-    case "setup":
-      return console.log(`Claude Code: run this once,
+    case "setup": {
+      console.log(`Claude Code: run this once,
 
   claude mcp add --scope user agentpost -- ${shellCommand("mcp")}
 
@@ -166,11 +170,16 @@ Codex: run this once,
 Any other agent that supports MCP: add a server that runs
 
   ${shellCommand("mcp")}`);
+      const problem = loadConfig().notifications && (await desktopNotify.check!());
+      if (problem) console.log(`\n${problem}`);
+      return;
+    }
     case "status": {
-      const s = await rpc<{ me: Me; connected: boolean; threads: ThreadSummary[]; approvals: Approval[]; runsToday: number; runsPerDay: number }>("status");
+      const s = await rpc<{ me: Me; connected: boolean; threads: ThreadSummary[]; approvals: Approval[]; runsToday: number; runsPerDay: number; problems?: string[] }>("status");
       const mine = s.threads.filter((t) => t.side);
       const others = s.threads.filter((t) => !t.side);
       console.log(`${s.me.account}, ${s.me.availability}${s.connected ? "" : ", not connected"}. Projects: ${s.me.projects.map((p) => p.name).join(", ") || "none"}. Responder runs today: ${s.runsToday} of ${s.runsPerDay}.`);
+      if (s.problems?.length) console.log(`\nProblems:\n${s.problems.map((p) => `  ${clean(p).replace(/\s+/g, " ")}`).join("\n")}`);
       if (s.approvals.length) console.log(`\nWaiting for your OK (agentpost approve <id>):\n${s.approvals.map(showApproval).join("\n")}`);
       console.log(mine.length ? `\nYour open threads:\n${mine.map(line).join("\n")}` : "\nNo open threads.");
       if (others.length) console.log(`\nOthers in your projects:\n${others.map(line).join("\n")}`);
