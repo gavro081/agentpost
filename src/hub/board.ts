@@ -6,7 +6,7 @@ import type { HostRequest } from "./git-host.ts";
 import type { Caller, Notify } from "./service.ts";
 import type { Row, Store } from "./store.ts";
 
-/** Without activity for this long, an item no longer causes warnings, and later disappears. */
+/** Without activity for this long, an item no longer causes warnings, and later is deleted. */
 const STALE_MS = 3 * 24 * 60 * 60 * 1000;
 const GONE_MS = 30 * 24 * 60 * 60 * 1000;
 /** The clocks of the hub, the host and the clients differ, and links are often added right after a merge. */
@@ -70,9 +70,10 @@ export class Board {
         this.store.run("DELETE FROM seen_on WHERE work = ? AND device = ?", w.id, c.device);
         // Another of this person's devices still has it.
         if (this.store.one("SELECT 1 FROM seen_on WHERE work = ?", w.id)) continue;
+        // Hidden, not deleted: when the branch is back, so are its notes, and nobody is told again about the same files.
         // Work that waits for a review is often no longer checked out.
         const open = this.store.one(`SELECT 1 FROM work w WHERE w.id = ? AND EXISTS (SELECT 1 ${REQUEST})`, w.id);
-        if (w.goal === null && (!open || w.status === "done")) this.remove(w.id);
+        if (w.goal === null && !open && w.status === "active") this.store.run("UPDATE work SET status = 'hidden' WHERE id = ?", w.id);
       }
       for (const id of seen) this.findOverlaps(id, notify);
       for (const w of this.store.all("SELECT id FROM work WHERE updated < ?", this.h.now() - GONE_MS)) this.remove(w.id);
@@ -88,7 +89,8 @@ export class Board {
         `INSERT INTO work (id, project, account, repo, branch, goal, approach, areas, paths, status, created, updated)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', 'active', ?, ?)
          ON CONFLICT (project, account, repo, branch) DO UPDATE SET goal = excluded.goal, approach = excluded.approach, areas = excluded.areas,
-           status = 'active', updated = excluded.updated`,
+           -- The files of a hidden item can be old. The next report has the current ones.
+           paths = CASE status WHEN 'hidden' THEN '[]' ELSE paths END, status = 'active', updated = excluded.updated`,
         this.store.nextId("work"), projectId, c.account, input.repo, input.branch, input.goal, input.approach ?? null, JSON.stringify(input.areas), now, now);
       const { id } = this.store.one("SELECT id FROM work WHERE project = ? AND account = ? AND repo = ? AND branch = ?", projectId, c.account, input.repo, input.branch)!;
       this.findOverlaps(id, notify);
@@ -101,11 +103,17 @@ export class Board {
     const projectId = this.h.project(c, project);
     const row = this.store.one("SELECT * FROM work WHERE id = ? AND project = ? AND account = ?", id, projectId, c.account);
     if (!row) throw new HubError(404, "not-found", "You have no such work item in this project.");
-    this.store.run(
-      "UPDATE work SET goal = ?, approach = ?, areas = ?, status = ?, link = ?, updated = ? WHERE id = ?",
-      input.goal ?? row.goal, input.approach ?? row.approach, input.areas ? JSON.stringify(input.areas) : row.areas,
-      input.status ?? row.status, input.link ?? row.link, this.h.now(), id);
-    return this.item(id);
+    return this.h.write((notify) => {
+      // Declared work is shown, whether or not it is checked out.
+      const status = input.status ?? (row.status === "hidden" && input.goal ? "active" : row.status);
+      this.store.run(
+        "UPDATE work SET goal = ?, approach = ?, areas = ?, status = ?, link = ?, updated = ? WHERE id = ?",
+        input.goal ?? row.goal, input.approach ?? row.approach, input.areas ? JSON.stringify(input.areas) : row.areas,
+        status, input.link ?? row.link, this.h.now(), id);
+      // What others changed while it was hidden was not compared with it.
+      if (row.status === "hidden") this.findOverlaps(id, notify);
+      return this.item(id);
+    });
   }
 
   list(c: Caller, project: string): WorkItem[] {
@@ -144,13 +152,13 @@ export class Board {
         // Work on that branch from after the merge is something new.
         if (q.state === "merged")
           this.store.run(
-            "UPDATE work SET status = 'done', updated = max(updated, ?) WHERE project = ? AND repo = ? COLLATE NOCASE AND branch = ? AND status = 'active' AND updated <= ?",
+            "UPDATE work SET status = 'done', updated = max(updated, ?) WHERE project = ? AND repo = ? COLLATE NOCASE AND branch = ? AND status IN ('active', 'hidden') AND updated <= ?",
             q.mergedAt, r.project, r.name, q.branch, q.mergedAt! + MARGIN_MS);
         // It was only still here because of its merge request.
         else if (before.get(q.number) === "open")
-          for (const w of this.store.all(
-            "SELECT id FROM work WHERE project = ? AND repo = ? COLLATE NOCASE AND branch = ? AND goal IS NULL AND id NOT IN (SELECT work FROM seen_on)", r.project, r.name, q.branch))
-            this.remove(w.id);
+          this.store.run(
+            "UPDATE work SET status = 'hidden' WHERE project = ? AND repo = ? COLLATE NOCASE AND branch = ? AND goal IS NULL AND status = 'active' AND id NOT IN (SELECT work FROM seen_on)",
+            r.project, r.name, q.branch);
       }
       this.store.run("UPDATE repos SET seen = max(seen, ?) WHERE id = ?", Math.max(...found.map((q) => q.updatedAt)), repo);
     });
@@ -180,7 +188,7 @@ export class Board {
       });
   }
 
-  /** The owner of an item, for messages about it. */
+  /** The owner of an item, for messages about it. Also of a hidden one: its owner may be back on that branch soon. */
   owner(projectId: number, id: number): number {
     const row = this.store.one("SELECT account FROM work WHERE id = ? AND project = ?", id, projectId);
     if (!row) throw new HubError(404, "not-found", "There is no such work item in this project.");

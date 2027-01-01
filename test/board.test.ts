@@ -90,6 +90,72 @@ describe("the hub's board", () => {
     report("ana", "b", ["x.ts"]);
     expect(hub.board.list(c.ana!, "shop")[0]!.id).toBeGreaterThan(id);
   });
+  it("hides work while its branch is not checked out, and brings the same item back", () => {
+    report("ana", "a", ["x.ts"]);
+    report("ben", "b", ["x.ts"]);
+    const mine = () => hub.board.list(c.ana!, "shop").filter((w) => w.person === "ana");
+    const [item] = mine();
+    const [overlap] = hub.board.overlaps(c.ben!, "shop");
+    const note = (text: string) => hub.send(c.ben!, "shop", SendBody.parse({ kind: "note", text, work: item!.id })).thread;
+    const first = note("mind the cache");
+    clock += 60_000;
+    report("ana", "main", []);
+    expect([mine(), hub.board.overlaps(c.ana!, "shop"), hub.board.overlaps(c.ben!, "shop")]).toEqual([[], [], []]);
+    // New files of ben meet only hidden work, so nobody is told yet.
+    report("ben", "b", ["x.ts", "y.ts", "z.ts"]);
+    expect([events("ana"), events("ben")]).toEqual([1, 1]);
+    const second = note("and the index");
+    expect(second).toMatchObject({ to: "ana", work: { id: item!.id, branch: "a" } });
+    hub.board.report(c.ana!, "shop", { items: [{ repo: "shop", branch: "a", paths: ["x.ts"], changed: item!.updatedAt }] });
+    expect(mine()).toEqual([{ ...item, notes: [first.id, second.id] }]);
+    expect(hub.board.overlaps(c.ben!, "shop")).toMatchObject([{ id: overlap!.id, updatedAt: overlap!.updatedAt, paths: ["x.ts"] }]);
+    expect([events("ana"), events("ben")]).toEqual([1, 1]);
+    // It comes back with another file that ben changes as well.
+    report("ana", "main", []);
+    report("ana", "a", ["x.ts", "y.ts"]);
+    expect([events("ana"), events("ben")]).toEqual([2, 2]);
+    expect(hub.board.overlaps(c.ana!, "shop")).toMatchObject([{ id: overlap!.id, updatedAt: clock, paths: ["x.ts", "y.ts"] }]);
+  });
+  it("shows hidden work again when it is declared, and deletes it after a month", () => {
+    const { id } = (report("ana", "a", ["x.ts"]), hub.board.list(c.ana!, "shop")[0]!);
+    const list = () => hub.board.list(c.ana!, "shop").filter((w) => w.person === "ana");
+    report("ana", "a", []);
+    report("ben", "b", ["x.ts"]);
+    // Its old files say nothing about what is being started now.
+    expect(hub.board.start(c.ana!, "shop", { repo: "shop", branch: "a", goal: "g", areas: [] }).item).toMatchObject({ id, paths: [] });
+    expect(events("ben")).toBe(0);
+    report("ana", "c", ["x.ts"]);
+    expect(events("ben")).toBe(1);
+    const other = list().find((w) => w.branch === "c")!.id;
+    report("ana", "c", []);
+    report("ben", "b", ["x.ts", "y.ts"]);
+    expect(hub.board.update(c.ana!, "shop", other, { link: "https://h/1" }).status).toBe("hidden");
+    expect(list().map((w) => w.id)).toEqual([id]);
+    hub.board.update(c.ana!, "shop", other, { goal: "h" });
+    expect(list().map((w) => w.id).sort()).toEqual([id, other]);
+    report("ana", "d", ["d.ts"]);
+    const old = list().find((w) => w.branch === "d")!.id;
+    const note = hub.send(c.ben!, "shop", SendBody.parse({ kind: "note", text: "hi", work: old })).thread.id;
+    report("ana", "d", []);
+    clock += 29 * DAY;
+    report("ben", "b", []);
+    expect(hub.thread(c.ben!, note).work).toMatchObject({ id: old });
+    clock += 2 * DAY;
+    report("ben", "b", []);
+    expect(hub.thread(c.ben!, note).work).toBeNull();
+    expect(() => hub.board.owner(1, old)).toThrow(/no such work item/);
+  });
+  it("finished work stays finished when its branch is checked out again", () => {
+    report("ana", "a", ["x.ts"]);
+    const { id, updatedAt } = hub.board.list(c.ana!, "shop")[0]!;
+    hub.board.update(c.ana!, "shop", id, { status: "done" });
+    report("ana", "a", []);
+    hub.board.report(c.ana!, "shop", { items: [{ repo: "shop", branch: "a", paths: ["x.ts"], changed: updatedAt }] });
+    expect(hub.board.list(c.ana!, "shop")).toEqual([]);
+    clock += 1000;
+    report("ana", "a", ["x.ts"]);
+    expect(hub.board.list(c.ana!, "shop")).toMatchObject([{ id }]);
+  });
   it("start shows what others do in that repo", () => {
     hub.board.start(c.ana!, "shop", { repo: "shop", branch: "a", goal: "faster cart", areas: ["cart"] });
     const r = hub.board.start(c.ben!, "shop", { repo: "shop", branch: "b", goal: "cart speed", areas: [] });
@@ -161,6 +227,28 @@ describe("with clients", () => {
     const news = await call<string>(ana, "next_turn", { session: "s", prompt: "go on" });
     expect(news).toMatch(/ben is changing the same files as you on another branch: src\/a\.ts/);
     expect(await call<string>(ana, "next_turn", { session: "s", prompt: "go on" })).toBe("");
+  });
+  it("tells nobody again after a switch to another branch and back", async () => {
+    const [ana, ben] = [await start("ana", "a"), await start("ben", "b")];
+    for (const p of [ana, ben]) {
+      write(p, "src/a.ts", p === ana ? "2" : "3");
+      git(p, "commit", "-qam", "second");
+      await p.daemon.checkAll();
+    }
+    await until(() => ana.notices.length && ben.notices.length);
+    const turn = (p: Person) => call<string>(p, "next_turn", { session: "s", prompt: "go on" });
+    for (const p of [ana, ben]) expect(await turn(p)).toMatch(/is changing the same files as you/);
+    const before = await call<WorkItem[]>(ben, "list_work");
+    git(ana, "checkout", "-q", "main");
+    await ana.daemon.checkAll();
+    expect((await call<WorkItem[]>(ben, "list_work")).map((w) => w.person)).toEqual(["ben"]);
+    // Ana's work is hidden, so it does not hold back an edit.
+    expect(await call(ben, "editing")).toMatchObject({ hold: false });
+    git(ana, "checkout", "-q", "a");
+    await ana.daemon.checkAll();
+    expect(await call<WorkItem[]>(ben, "list_work")).toEqual(before);
+    for (const p of [ana, ben]) expect(await turn(p)).toBe("");
+    expect([ana, ben].map((p) => p.notices.length)).toEqual([1, 1]);
   });
   it("declares, updates and finishes work, and reminds once per branch", async () => {
     const [ana, ben] = [await start("ana", "a"), await start("ben", "b")];

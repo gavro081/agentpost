@@ -87,7 +87,8 @@ export interface WorkItem {
   areas: string[];
   paths: string[];
   link: string | null;
-  status: "active" | "done";
+  /** Hidden: known from git only, and not checked out now. Lists leave these out. */
+  status: "active" | "done" | "hidden";
   /** No activity for some days. */
   stale: boolean;
   updatedAt: number;
