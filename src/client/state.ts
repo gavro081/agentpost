@@ -58,7 +58,8 @@ export interface Approval {
   project: string;
   /** What the sender asked for. */
   asked: string;
-  status: "pending" | "approved" | "refused" | "expired";
+  /** used: approved, and handed to the agent to carry out. */
+  status: "pending" | "approved" | "used" | "refused" | "expired";
   created: number;
 }
 /** An approval that was also sent to team chat. */
@@ -180,6 +181,10 @@ export class State {
   /** False when the approval was no longer pending. */
   decide(id: number, status: "approved" | "refused" | "expired"): boolean {
     return this.run("UPDATE approvals SET status = ? WHERE id = ? AND status = 'pending'", status, id).changes === 1;
+  }
+  /** Written down before the call is handed out, so that one approval never starts it twice. */
+  useApproval(id: number) {
+    this.run("UPDATE approvals SET status = 'used' WHERE id = ? AND status = 'approved'", id);
   }
   /** Withdraws what is still pending for a thread, except the call the run is paused at. */
   dropApprovals(thread: string, except = "") {

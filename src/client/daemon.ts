@@ -26,6 +26,8 @@ import { closeWorkspace, hasWorkspace, openWorkspace, type Workspace } from "./w
 const CHECK_MS = 60_000;
 const RUN_LIMIT_MS = 15 * 60_000;
 const BREADCRUMB_MS = 12 * 60 * 60 * 1000;
+/** Approved calls that may come back after a restart: looking twice changes nothing, and the hub takes one answer per turn. */
+const REPEATABLE = new Set(["Read", "Grep", "Glob", OWN_TOOLS.respond]);
 
 interface ActiveRun {
   thread: Thread;
@@ -633,9 +635,10 @@ export class Daemon {
     const saved = JSON.parse(this.o.state.get(key) ?? "{}") as { id?: number; prompt?: string };
     if (saved.id === a.id)
       return { prompt: saved.prompt ?? decidedPrompt(what, true, "(The client was stopped while this ran, so it may or may not have finished. It was not started again.)") };
+    // Before the guard, which marks the approval as used.
+    if (signal.aborted) return { prompt: "", finished: true };
     const g = await this.guard({ run, call: a.call, tool: a.tool, input: a.input });
     if (g.decision !== "allow") return { prompt: decidedPrompt(what, false, g.reason) };
-    if (signal.aborted) return { prompt: "", finished: true };
     this.o.state.set(key, JSON.stringify({ id: a.id }));
     const r = await this.carryOutTool(run, active, a.tool, g.updatedInput ?? a.input, signal).catch((e) => ({ text: `It failed: ${(e as Error).message}` }));
     if ("value" in r && a.tool === OWN_TOOLS.respond) return { prompt: "", finished: true };
@@ -656,7 +659,12 @@ export class Daemon {
     if (known && known.status !== "pending") {
       // What runs must be exactly what the owner saw.
       if (known.tool !== p.tool || JSON.stringify(known.input) !== input) return { decision: "deny", reason: "This differs from the call that was approved." };
-      if (known.status === "approved") {
+      if (known.status === "used" && !REPEATABLE.has(p.tool))
+        return { decision: "deny", reason: "The owner approved this and it was started, but the run was interrupted, so it may or may not have finished. It was not started again. Say so in your answer, and do not run it again yourself." };
+      if (known.status === "approved" || known.status === "used") {
+        // A run that is being stopped must not use up the approval.
+        if (active.signal.aborted) return { decision: "deny", reason: "This run was stopped." };
+        this.o.state.useApproval(known.id);
         // Approving a search elsewhere does not mean printing the secrets found there.
         const skip = p.tool === "Grep" && !looksSecretPath(targetOf(p.input.path, folder));
         return { decision: "allow", reason: "approved by the owner", ...(skip && { updatedInput: skipSecrets(p.input) }) };
