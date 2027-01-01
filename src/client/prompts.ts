@@ -59,7 +59,7 @@ export const describeSimilar = (threads: Thread[], now: number) =>
   `Not sent yet, because similar questions were already answered:\n${threads.map((t) => {
     const answer = t.messages.findLast((m) => m.move === "answer")!;
     const days = Math.floor((now - answer.at) / 86_400_000);
-    return `\n${t.id.slice(0, 8)}, ${days === 0 ? "today" : `${days} day(s) ago`}, answered by ${answer.author}\nQ: ${t.text.slice(0, 500)}\nA: ${answer.text.slice(0, 2000)}${answer.evidence ? `\nEvidence: ${answer.evidence.slice(0, 500)}` : ""}`;
+    return `\n${t.id.slice(0, 8)}, ${t.repo ? `repo ${t.repo}, ` : ""}${days === 0 ? "today" : `${days} day(s) ago`}, answered by ${answer.author}\nQ: ${t.text.slice(0, 500)}\nA: ${answer.text.slice(0, 2000)}${answer.evidence ? `\nEvidence: ${answer.evidence.slice(0, 500)}` : ""}`;
   }).join("\n")}\n\nIf this answers it, use it. Otherwise send again with force=true.`;
 
 export const WAITING = "This waits for the owner's approval. Stop now without calling anything else. You are continued with the result once they have decided.";

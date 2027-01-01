@@ -44,6 +44,8 @@ docker exec agentpost agentpost-hub repo-add shop https://gitlab.example.com/tea
 
 Needs Node 24 or newer, and Claude Code, Codex or OpenCode for answering.
 
+Desktop notifications on Linux need `notify-send` (the `libnotify-bin` package on Debian and Ubuntu). Without it, use `agentpost discord`, or set `notifications = false` in the settings.
+
 ```sh
 npm install && npm run build && npm install -g .
 
@@ -55,6 +57,19 @@ agentpost setup                      # how to connect Claude Code, Codex or anot
 Add a `.agentpost.toml` containing `project = "shop"` to the repository, so agents know which project it belongs to.
 
 Then ask your agent something like "ask ben why the staging cache is off".
+
+### Start it when you sign in
+
+Commands and agent sessions start the client, but after a reboot questions wait until you use one. To start it when you sign in (Linux with systemd, or macOS):
+
+```sh
+agentpost service install      # undo with: agentpost service remove
+```
+
+- `agentpost stop` still works. The client then stays stopped until the next sign-in, or until something else starts it.
+- The service remembers your `PATH`, to find git and your agent, and where Node and agentpost are. Run the command again when these change.
+- It does not see other variables from your shell, such as an API key. On Linux, set those in `~/.config/environment.d/`.
+- On a Linux machine where nobody signs in, also run `loginctl enable-linger`, so that it starts with the machine.
 
 ## Every day
 
