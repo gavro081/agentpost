@@ -348,14 +348,17 @@ export class Daemon {
   /** For people the owner wants to be asked about, nothing starts without an OK. */
   private startApproval(t: Thread): Approval["status"] {
     const call = `start:${t.messages.length}`;
+    const input = { text: lastText(t), ...(t.action && { action: t.action }) };
     const known = this.o.state.approvalFor(t.id, call);
-    if (known) return known.status;
+    // An OK from before approvals named the action does not count for it.
+    if (known?.status === "approved" && JSON.stringify(known.input.action) !== JSON.stringify(input.action)) this.o.state.forgetApproval(known.id);
+    else if (known) return known.status;
     // Only the device that takes the turn asks, because only there an OK has an effect.
     this.inFolder("", t.id, async () => {
       if (!(await this.o.hub.claim(t.id))) return void this.retryAt.set(t.id, this.o.now() + CHECK_MS);
-      this.o.state.addApproval(t, call, { tool: "start", input: { text: lastText(t) } }, `you want to be asked about everything from ${t.from}`, this.o.now());
+      this.o.state.addApproval(t, call, { tool: "start", input }, `you want to be asked about everything from ${t.from}`, this.o.now());
       const { id } = this.o.state.approvalFor(t.id, call)!;
-      this.tellOnce(`approval:${id}`, `Answer ${t.from}?`, `${lastText(t)}\nagentpost approve ${id}`);
+      this.tellOnce(`approval:${id}`, t.action ? `Run an action for ${t.from}?` : `Answer ${t.from}?`, `${t.action ? `${describeStart(input)}\n` : ""}${lastText(t)}\nagentpost approve ${id}`);
       await this.renew(t.id, "waiting for approval");
     });
     return "pending";
@@ -1086,5 +1089,11 @@ const filesIn = (c: ToolCall): string[] =>
   /^mcp__agentpost__(send|respond)$/.test(c.tool) && Array.isArray(c.input.files) ? c.input.files.map(String) : [];
 const lastText = (t: Thread) => t.messages.at(-1)?.text ?? t.text;
 export const short = (id: string) => id.slice(0, 8);
+/** The name and values come from the sender, so they are quoted. */
+const describeStart = ({ action }: { action?: Thread["action"] }) => {
+  if (!action) return "let your agent look into it";
+  const values = Object.entries(action.params).map(([k, v]) => `${JSON.stringify(k)}=${JSON.stringify(v)}`).join(", ");
+  return `run your action ${JSON.stringify(action.name)}${values && ` with ${values}`}`;
+};
 export const describeCall = (c: ToolCall) =>
-  c.tool === "Bash" ? String(c.input.command) : c.tool === "start" ? "let your agent look into it" : c.tool === "get_file" || c.tool === "attach" ? `send the file ${String(c.input.path)}` : c.tool === "Read" ? `Read ${String(c.input.file_path)}` : `${c.tool} ${JSON.stringify(c.input)}`;
+  c.tool === "Bash" ? String(c.input.command) : c.tool === "start" ? describeStart(c.input) : c.tool === "get_file" || c.tool === "attach" ? `send the file ${String(c.input.path)}` : c.tool === "Read" ? `Read ${String(c.input.file_path)}` : `${c.tool} ${JSON.stringify(c.input)}`;

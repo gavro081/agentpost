@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { buildCommand, runAction } from "../src/client/actions.ts";
+import { describeCall } from "../src/client/daemon.ts";
 import { Config } from "../src/client/config.ts";
 import type { GuardAnswer } from "../src/client/daemon.ts";
 import { ask, person, read, settled, until, useHub, wants, type Person } from "./support.ts";
@@ -129,5 +130,23 @@ describe("trust", () => {
     await ben.daemon.handle("approve", { id: (await until(() => ben.state.pending()[0])).id, approve: false });
     expect((await settled(ana, second.thread.id, "declined")).messages.at(-1)!.text).toBe("ben declined this.");
     expect((await read(ana, second.thread.id)).messages).toHaveLength(2);
+  });
+  it("ask: the approval names the action it would run", async () => {
+    const [ana, ben] = [await person("ana"), await person("ben")];
+    ben.config.trust = { ana: "ask" };
+    ben.config.projects.shop!.actions = { wipe: { command: ["echo", "wiped {env}"], description: "", parameters: { env: ["staging"] }, seconds: 5 } };
+    const { thread } = await ask(ana, "ben", "Is the README up to date?", { kind: "request", action: { name: "wipe", params: { env: "staging" } }, wait: 0 });
+    const first = await until(() => ben.state.pending()[0]);
+    expect(describeCall(first)).toBe('run your action "wipe" with "env"="staging"');
+    expect(await until(() => ben.notices.find((n) => n.startsWith("Run an action for ana?")))).toContain('"wipe"');
+    // One saved by an older version did not show the action, so its OK is not used.
+    ben.state.forgetApproval(first.id);
+    ben.state.addApproval({ id: thread.id, from: "ana", project: "shop", text: "x" }, first.call, { tool: "start", input: { text: "x" } }, "x", Date.now());
+    await ben.daemon.handle("approve", { id: ben.state.pending()[0]!.id, approve: true });
+    const again = await until(() => ben.state.pending()[0]);
+    expect(again.input.action).toEqual({ name: "wipe", params: { env: "staging" } });
+    expect((await read(ana, thread.id)).messages).toHaveLength(1);
+    await ben.daemon.handle("approve", { id: again.id, approve: true });
+    expect((await settled(ana, thread.id, "answered")).messages.at(-1)!.text).toBe("wiped staging");
   });
 });
