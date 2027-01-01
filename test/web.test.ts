@@ -59,6 +59,14 @@ describe("signing in", () => {
     admin.revoke("ben");
     expect((await web("ben", "GET", "/me")).status).toBe(401);
   });
+  it("a link used in a signed-in browser replaces the session, and an old one leaves it", async () => {
+    const used = (await signIn("ben")).code;
+    const failed = await web("ana", "POST", "/session", { code: used });
+    expect([failed.status, failed.cookie]).toEqual([401, ""]);
+    const { code } = (await client("ben", "POST", "/web-code")).body;
+    cookies.ana = (await web("ana", "POST", "/session", { code })).cookie.split(";")[0]!;
+    expect((await web("ana", "GET", "/me")).body.account).toBe("ben");
+  });
   it("other sites cannot act through a session", async () => {
     const id = await ask();
     expect((await web("ana", "POST", `/threads/${id}/close`, undefined, {})).status).toBe(403);
@@ -104,6 +112,31 @@ describe("the page", () => {
     expect((await web("ana", "PUT", "/projects/shop/members/ana", { role: "member" })).body.code).toBe("last-admin");
     expect((await web("ana", "DELETE", "/projects/shop/members/eve")).status).toBe(200);
     expect((await web("eve", "GET", "/projects/shop/threads")).status).toBe(404);
+  });
+  it("adding someone who is already there changes nothing and says so", async () => {
+    expect((await web("ana", "POST", "/projects/shop/members/eve")).status).toBe(200);
+    await web("ana", "PUT", "/projects/shop/members/eve", { role: "admin" });
+    const r = await web("ana", "POST", "/projects/shop/members/eve");
+    expect([r.status, r.body.code]).toEqual([409, "already-member"]);
+    expect((await web("eve", "GET", "/me")).body.projects[0].role).toBe("admin");
+    expect((await web("ben", "POST", "/projects/shop/members/eve")).status).toBe(403);
+    expect((await web("ana", "POST", "/projects/shop/members/nobody")).body.code).toBe("no-account");
+  });
+  it("the server command keeps roles too, and the last admin", async () => {
+    const roles = () => admin.list().projects[0]!.members.map((m) => `${m.name} ${m.role}`);
+    expect(admin.addMember("shop", "ana")).toBe("admin");
+    expect(() => admin.addMember("shop", "ana", "member")).toThrow("at least one admin");
+    expect(() => admin.removeMember("shop", "ana")).toThrow("at least one admin");
+    expect(roles()).toEqual(["ana admin", "ben member"]);
+    admin.addMember("shop", "ben", "admin");
+    admin.addMember("shop", "ana", "member");
+    expect(roles()).toEqual(["ana member", "ben admin"]);
+    admin.removeMember("shop", "ana");
+    expect(roles()).toEqual(["ben admin"]);
+    // A new project has no admin yet, and its members can still be removed.
+    admin.createProject("new");
+    admin.addMember("new", "eve");
+    admin.removeMember("new", "eve");
   });
   it("a feature that is off is refused by the hub", async () => {
     await web("ana", "PUT", "/projects/shop/features", { files: false, board: true });

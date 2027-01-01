@@ -81,13 +81,20 @@ export class Hub {
         this.store.run("UPDATE comments SET state = 'failed' WHERE state = 'waiting' AND repo IN (SELECT id FROM repos WHERE project = ?)", id);
     });
   }
+  /** Adding never changes the role of someone who is already there; `setMember` does that. */
+  addMember(c: Caller, project: string, name: string) {
+    const projectId = this.adminOf(c, project);
+    this.store.transaction(() => {
+      const added = this.store.run(
+        "INSERT OR IGNORE INTO memberships (project, account, role) VALUES (?, ?, 'member')", projectId, this.accountId(name));
+      if (!added.changes) throw new HubError(409, "already-member", `${name} is already in this project. Nothing changed.`);
+    });
+  }
   setMember(c: Caller, project: string, name: string, role: Member["role"]) {
     const projectId = this.adminOf(c, project);
     this.store.transaction(() => {
-      const account = this.store.one("SELECT id FROM accounts WHERE name = ?", name);
-      if (!account) throw new HubError(404, "no-account", `There is no account called "${name}". A server admin can create it.`);
       this.store.run(
-        "INSERT INTO memberships (project, account, role) VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET role = excluded.role", projectId, account.id, role);
+        "INSERT INTO memberships (project, account, role) VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET role = excluded.role", projectId, this.accountId(name), role);
       this.keepAnAdmin(projectId);
     });
   }
@@ -97,6 +104,11 @@ export class Hub {
       this.store.run("DELETE FROM memberships WHERE project = ? AND account = (SELECT id FROM accounts WHERE name = ?)", projectId, name);
       this.keepAnAdmin(projectId);
     });
+  }
+  private accountId(name: string): number {
+    const account = this.store.one("SELECT id FROM accounts WHERE name = ?", name);
+    if (!account) throw new HubError(404, "no-account", `There is no account called "${name}". A server admin can create it.`);
+    return account.id;
   }
   private keepAnAdmin(project: number) {
     if (!this.store.one("SELECT 1 FROM memberships WHERE project = ? AND role = 'admin'", project))
