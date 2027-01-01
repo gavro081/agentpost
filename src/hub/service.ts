@@ -204,9 +204,10 @@ export class Hub {
       const key = duplicateKey(input.text);
       // An action is run anew each time, for example to see the latest logs.
       if (!input.force && !input.action) {
+        // The same words about another repo or work item are a new matter. IS also matches two empty values.
         const same = this.store
-          .all("SELECT * FROM threads WHERE project = ? AND sender = ? AND receiver = ? AND dup_key = ? AND kind = ? ORDER BY created DESC",
-            projectId, c.account, to.id, key, input.kind)
+          .all("SELECT * FROM threads WHERE project = ? AND sender = ? AND receiver = ? AND dup_key = ? AND kind = ? AND repo IS ? AND work IS ? ORDER BY created DESC",
+            projectId, c.account, to.id, key, input.kind, input.repo ?? null, input.work ?? null)
           .find((t) => blocksDuplicate(this.fresh(t, notify)) && this.sameFiles(t.id, input.files));
         if (same) this.dropUploads(c, input.files);
         if (same) return { thread: this.view(c, same.id), duplicate: true };

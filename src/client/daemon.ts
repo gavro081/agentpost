@@ -946,19 +946,21 @@ export class Daemon {
     const active = p.run ? this.runs.get(p.run) : undefined;
     if (p.run && !active) throw new Error("This run is not known to agentpost.");
     const project = active?.project ?? (await this.projectFor(p.cwd));
-    if (p.kind === "question" && !p.force && !active && p.by !== "human") {
-      const similar = (await this.o.hub.search(project, p.text)).filter((t) => isSimilar(t.text, p.text)).slice(0, 3);
-      // The very same question to the same person is handled by the hub.
-      if (similar.length && !similar.some((t) => duplicateKey(t.text) === duplicateKey(p.text) && t.to === (p.to ?? t.to) && t.side === "sender")) return { similar };
-    }
     const work = p.work === undefined ? undefined : (await this.o.hub.work(project)).find((w) => w.id === p.work);
     if (p.work !== undefined && !work) throw new Error("There is no such work item. Use list_work.");
+    const repo = work?.repo ?? repoName(active?.folder ?? p.cwd);
+    if (p.kind === "question" && !p.force && !active && p.by !== "human") {
+      const similar = (await this.o.hub.search(project, p.text)).filter((t) => isSimilar(t.text, p.text)).slice(0, 3);
+      // The very same question to the same person, about the same repo and work item, is handled by the hub.
+      if (similar.length && !similar.some((t) => duplicateKey(t.text) === duplicateKey(p.text) && t.to === (p.to ?? t.to) && t.side === "sender"
+        && t.repo === repo && t.work?.id === p.work)) return { similar };
+    }
     let to = work?.person ?? p.to;
     if (!to) throw new Error("Who is it for? Set `to`, or `work` for the owner of a work item.");
     if (p.files?.length) to = await this.o.hub.whoIs(project, to);
     const { ids: files, sent } = await this.attach(p.files, active?.folder ?? p.cwd, project, to, active ? "agent" : (p.by ?? "agent"), active !== undefined);
     const body: SendInput = {
-      to, kind: p.kind, text: p.text, files, ...(work && { work: work.id }), repo: work?.repo ?? repoName(active?.folder ?? p.cwd), by: active ? "agent" : (p.by ?? "agent"),
+      to, kind: p.kind, text: p.text, files, ...(work && { work: work.id }), repo, by: active ? "agent" : (p.by ?? "agent"),
       ...(p.force && { force: true }), ...(p.action && { action: p.action }), ...(active && { parent: active.thread.id }),
     };
     const { thread, duplicate } = await this.o.hub.send(project, body);
