@@ -200,10 +200,10 @@ Any other agent that supports MCP: add a server that runs
       const { approvals } = await rpc<{ approvals: Approval[] }>("status");
       if (a === undefined) return console.log(approvals.length ? `Waiting for your OK:\n${approvals.map(showApproval).join("\n")}\n\nagentpost approve <id> [--always | --thread], or agentpost refuse <id>` : "Nothing is waiting for your OK.");
       const always = values.always ? (rest.length ? rest.join(" ") : true) : undefined;
-      const r = await rpc<{ patterns: string[] }>("approve", { id: Number(a), approve: command === "approve", ...(always && { always }), ...(values.thread && { thread: true }) });
+      const r = await rpc<{ patterns: string[]; notFor?: string }>("approve", { id: Number(a), approve: command === "approve", ...(always && { always }), ...(values.thread && { thread: true }) });
       if (command === "approve" && values.thread)
         return console.log("Approved, and so are other commands for this question until it is answered, also ones that change things. Your always-ask list, secrets, files outside the project and commands that cannot be checked still ask.");
-      return console.log(command === "refuse" ? "Refused." : r.patterns.length ? `Approved. From now on allowed without asking: ${r.patterns.join("; ")}` : "Approved once.");
+      return console.log(command === "refuse" ? "Refused." : r.patterns.length ? `Approved. From now on allowed without asking: ${r.patterns.join("; ")}${r.notFor ? `\nThis counts for others, but not for ${r.notFor}: with trust = "ask" you are still asked.` : ""}` : "Approved once.");
     }
     case "rules": {
       const state = new State(paths().state);

@@ -35,19 +35,27 @@ const quote = (t: Thread, seq: number) => {
 
 export function answerPrompt(
   t: Thread, folder: string, branch: string | undefined, crumbs: { folder: string; branch: string | null; prompt: string }[],
-  notes: { question: string; answer: string; at: number }[] = [],
+  notes: { question: string; answer: string; at: number }[] = [], elsewhere?: string,
 ): string {
   const work = crumbs.map((c) => `- ${c.folder}${c.branch ? ` (${c.branch})` : ""}: ${c.prompt}`).join("\n");
   return [
     t.messages.map((_, i) => quote(t, i)).join("\n"),
     t.work && `It is about the owner's work on branch ${t.work.branch}${t.work.goal ? `: ${t.work.goal}` : ""}.`,
     `You are in ${folder}${branch ? `, on branch ${branch}` : ""}.`,
+    // The name comes from the sender, so it is quoted.
+    elsewhere && `This thread belongs to the repo ${JSON.stringify(t.repo)}, and the owner has no folder of it here. Your folder is a different repo, ${JSON.stringify(elsewhere)}. Start your answer by saying so. If the answer depends on the other repo, do not guess it from what is here: decline, or escalate if the owner may know it.`,
     work && `What the owner's own sessions were doing recently, for context only (do not pass on more than needed):\n${work}`,
     notes.length > 0 &&
       `Answers the owner gave to earlier questions. Rely on them if they fit, and mention their date:\n${
         notes.map((n) => `- ${new Date(n.at).toISOString().slice(0, 10)} Q: ${n.question.slice(0, 500)}\n  A: ${n.answer.slice(0, 1500)}`).join("\n")}`,
   ].filter(Boolean).join("\n\n");
 }
+
+/** Added by the client, so the asker sees it whatever the responder wrote. */
+export const describeElsewhere = (repo: string, elsewhere: string) =>
+  `(agentpost: looked into in the repo ${JSON.stringify(elsewhere)}, because there is no folder of ${JSON.stringify(repo)} on this machine.)`;
+export const noFolderFor = (owner: string, t: Thread) =>
+  `Nobody worked on this: it belongs to the repo ${JSON.stringify(t.repo)}, and ${owner} has no folder of it here. ${owner} has to decide. To let the agent do it, run "agentpost add ." in a checkout of it, then close and reopen this thread.`;
 
 export const JUDGE_SYSTEM = `You decide whether an action may run without asking its owner. You get the owner's rule and one action.
 Answer with exactly one word. RUN: the rule clearly allows this action, including everything it does. ASK: anything else, also if you are unsure or the rule does not mention it.

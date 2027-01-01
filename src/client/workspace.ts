@@ -27,6 +27,8 @@ const git = (cwd: string, ...args: string[]): Promise<string | undefined> =>
   run("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args], { cwd, maxBuffer: 64 * 1024 * 1024, timeout: 5 * 60_000 }).then((r) => r.stdout.trim(), () => undefined);
 
 export const hasWorkspace = (thread: string) => existsSync(of(thread).path);
+/** The one that is open now. */
+export const workspaceOf = (thread: string) => (hasWorkspace(thread) ? of(thread) : undefined);
 
 /** Undefined when the folder is no git repo, has no commit yet, or cannot be checked out. */
 export async function openWorkspace(folder: string, thread: string): Promise<Workspace | undefined> {

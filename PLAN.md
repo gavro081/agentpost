@@ -91,7 +91,7 @@ Enforced by the hub. The numbers are starting values, fixed for everyone until r
 A message does not land in someone's open session. The agentpost client on their machine starts a separate agent for it, the **responder**.
 
 1. The client, an ordinary background program, receives the message from the hub. Waiting costs no tokens.
-2. It starts a fresh agent run in the matching project folder, with the owner's chosen agent, model and instructions.
+2. It starts a fresh agent run in the matching project folder, with the owner's chosen agent, model and instructions. Without a folder of the thread's repo, a `request` goes to the owner, and a `question` is answered from another folder with a note that says so.
 3. The responder looks into it, calls `respond`, and exits.
 4. If it needs an approval or a `clarify` answer, the run ends and the same conversation is resumed when that arrives. Nothing sits waiting.
 
