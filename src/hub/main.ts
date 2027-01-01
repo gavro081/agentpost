@@ -49,11 +49,28 @@ try {
     case "serve": {
       const store = open();
       const app = buildServer(store);
-      const sync = new GitSync(store, new Hub(store), { tokens: tokens(), log: (line) => console.log(line) });
-      const address = await app.listen({ port: Number(process.env.PORT ?? 8787), host: process.env.HOST ?? "127.0.0.1" });
+      let stopSync: () => Promise<void>, address: string;
+      try {
+        const sync = new GitSync(store, new Hub(store), { tokens: tokens(), log: (line) => console.log(line) });
+        address = await app.listen({ port: Number(process.env.PORT ?? 8787), host: process.env.HOST ?? "127.0.0.1" });
+        stopSync = sync.start();
+      } catch (e) {
+        await app.close();
+        store.close();
+        throw e;
+      }
+      let stopping: Promise<void> | undefined;
+      const stop = () => (stopping ??= stopSync()
+        .catch((e) => console.error((e as Error).message))
+        .then(() => app.close())
+        .then(() => store.close())
+        .then(() => process.exit(0), (e) => {
+          console.error((e as Error).message);
+          process.exit(1);
+        }));
+      for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, stop);
+      // Said last: whoever waits for this line may stop the hub at once.
       console.log(`agentpost hub listening on ${address}`);
-      const stopSync = sync.start();
-      for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => stopSync().then(() => app.close()).then(() => process.exit(0)));
       break;
     }
     case "project-create": {

@@ -97,4 +97,14 @@ describe("the page", () => {
     expect((await client("eve", "POST", `/threads/${id}/usage`, { model: "haiku", runs: 1, input: 1, cached: 0, output: 0 })).status).toBe(404);
     expect((await web("ana", "GET", "/projects/shop/usage?days=7")).body).toEqual([{ owner: "ben", sender: "ana", model: "haiku", runs: 2, input: 20, cached: 10, output: 2 }]);
   });
+  it("lists usage by the sums, not by one day of them", async () => {
+    const id = await ask();
+    const add = (model: string, input: number) => client("ben", "POST", `/threads/${id}/usage`, { model, runs: 1, input, cached: 0, output: 0 });
+    await add("many-small", 10);
+    await add("one-bigger", 15);
+    clock += 24 * 3600_000;
+    await add("many-small", 10);
+    await signIn("ana");
+    expect((await web("ana", "GET", "/projects/shop/usage?days=7")).body.map((u: { model: string }) => u.model)).toEqual(["many-small", "one-bigger"]);
+  });
 });
