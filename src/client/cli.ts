@@ -73,6 +73,8 @@ function parse(args: string[]) {
   const last = words[command === "say" ? 2 : command === "reopen" ? 1 : -1];
   const end = last ? last.index + 1 : args.length;
   const text = args.slice(end);
+  // Someone who asks for help must not send or reopen anything. As a text it can follow a `--`.
+  if (text.length === 1 && /^(-h|--help)$/.test(text[0]!)) args = ["--help"];
   if (text[0] === "--") text.shift();
   try {
     const parsed = parseArgs({ args: args.slice(0, end), allowPositionals: true, options: OPTIONS });

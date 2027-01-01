@@ -75,6 +75,14 @@ describe("command line", { timeout: 30_000 }, () => {
     expect(await sent("--project", "x", "say", "abc", "decline", "no")).toMatchObject({ move: "decline", text: "no" });
     expect(await sent("reopen", "abc", "-1", "is", "wrong")).toEqual({ id: "abc", text: "-1 is wrong" });
     expect(await sent("reopen", "abc")).toEqual({ id: "abc" });
+    // A lone --help shows the help, and changes nothing.
+    const before = calls.length;
+    for (const args of [["reopen", "abc", "--help"], ["say", "abc", "answer", "-h"]]) {
+      const [command, ...rest] = cliCommand(...args);
+      expect((await run(command!, rest, home)).out).toContain("agentpost <command>");
+    }
+    expect(calls).toHaveLength(before);
+    expect(await sent("reopen", "abc", "--", "--help")).toEqual({ id: "abc", text: "--help" });
   });
 
   it("explains an approval that is not a number, and the moves", async () => {
