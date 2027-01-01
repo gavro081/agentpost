@@ -156,7 +156,7 @@ export class Hub {
     return this.store.all(
       `SELECT o.name AS owner, s.name AS sender, u.model, sum(u.runs) AS runs, sum(u.input) AS input, sum(u.cached) AS cached, sum(u.output) AS output
        FROM usage u JOIN accounts o ON o.id = u.owner JOIN accounts s ON s.id = u.sender WHERE u.project = ? AND u.day > ?
-       GROUP BY u.owner, u.sender, u.model ORDER BY input + output DESC`,
+       GROUP BY u.owner, u.sender, u.model ORDER BY sum(u.input) + sum(u.output) DESC`,
       this.projectId(c, project), Math.floor(this.now() / DAY_MS) - days) as unknown as UsageRow[];
   }
 

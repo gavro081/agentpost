@@ -15,7 +15,7 @@ The full design and the current stage are in [PLAN.md](PLAN.md).
 
 ```sh
 docker build -t agentpost-hub .
-docker run -d --name agentpost -p 127.0.0.1:8787:8787 -v agentpost-data:/data agentpost-hub
+docker run -d --name agentpost --restart unless-stopped -p 127.0.0.1:8787:8787 -v agentpost-data:/data agentpost-hub
 
 docker exec agentpost agentpost-hub project-create shop
 docker exec agentpost agentpost-hub account-create ana     # prints an invite code

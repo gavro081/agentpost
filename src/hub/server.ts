@@ -138,9 +138,15 @@ export function buildServer(store: Store, now: () => number = Date.now): Fastify
       };
       const unsubscribe = hub.subscribe(caller, flush);
       const beat = setInterval(() => {
-        // A revoked device must not keep listening on a connection it opened earlier.
-        if (!hub.authenticate(key)) return stop();
-        out.write(": still here\n\n");
+        try {
+          // A revoked device must not keep listening on a connection it opened earlier.
+          if (!hub.authenticate(key)) return stop();
+          out.write(": still here\n\n");
+        } catch (e) {
+          // Unchecked, it may not stay either. The client connects again.
+          console.error(`Closed an event stream: ${(e as Error).message}`);
+          stop();
+        }
       }, HEARTBEAT_MS);
       const stop = () => {
         clearInterval(beat);
@@ -207,7 +213,19 @@ export function buildServer(store: Store, now: () => number = Date.now): Fastify
   }, { prefix: "/web" });
   servePage(app);
 
-  const sweep = setInterval(() => hub.expireDue(), SWEEP_MS);
+  // Only once it listens: a hub that fails to start must not be kept alive by its timer.
+  let sweep: NodeJS.Timeout | undefined;
+  app.addHook("onListen", (done) => {
+    sweep = setInterval(() => {
+      // A locked database or a full disk must not stop the hub. The next sweep tries again.
+      try {
+        hub.expireDue();
+      } catch (e) {
+        console.error(`Could not expire what is due: ${(e as Error).message}`);
+      }
+    }, SWEEP_MS);
+    done();
+  });
   app.addHook("preClose", async () => {
     clearInterval(sweep);
     for (const stop of [...streams]) stop();
