@@ -144,7 +144,7 @@ export class State {
   usageSince(time: number): { sender: string; model: string; runs: number; input: number; cached: number; output: number }[] {
     return this.all(
       `SELECT sender, model, sum(resumed = 0) AS runs, coalesce(sum(input), 0) AS input, coalesce(sum(cached), 0) AS cached, coalesce(sum(output), 0) AS output
-       FROM runs WHERE started >= ? GROUP BY sender, model ORDER BY input + output DESC`, time) as never;
+       FROM runs WHERE started >= ? GROUP BY sender, model ORDER BY total(input) + total(output) DESC`, time) as never;
   }
 
   // ---- the owner's notes ----

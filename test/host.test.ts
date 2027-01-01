@@ -62,8 +62,24 @@ describe.each(["gitlab", "github"])("merge requests from %s", (kind) => {
     // Waiting for a review, with another branch checked out.
     report("ana");
     expect(board()).toHaveLength(1);
+    const { id } = board()[0]!;
     list[0] = { ...list[0]!, state: "closed", at: (clock += 5000) };
     await sync.sync();
+    expect(board()).toEqual([]);
+    // Only hidden: the branch is checked out again.
+    report("ana", "cart");
+    expect(board()).toMatchObject([{ id, branch: "cart" }]);
+  });
+  it("closes hidden work that was merged, and still lists the merge request of hidden work", async () => {
+    report("ana", "cart");
+    report("ana");
+    list = [{ n: 1, branch: "cart", state: "open", at: clock }];
+    await sync.sync();
+    expect([board(), others()]).toEqual([[], [1]]);
+    const changed = clock;
+    list = [{ n: 1, branch: "cart", state: "merged", at: (clock += 60_000) }];
+    await sync.sync();
+    hub.board.report(c.ana!, "shop", { items: [{ repo: "shop", branch: "cart", paths: ["a.ts"], changed }] });
     expect(board()).toEqual([]);
   });
   it("closes work that was merged, but not newer work on the same branch", async () => {
@@ -181,7 +197,8 @@ describe.each(["gitlab", "github"])("merge requests from %s", (kind) => {
     await sync.sync();
     expect(board()).toEqual([]);
     report("ana");
-    hub.board.report(c.ana!, "shop", { items: [{ repo: "shop", branch: "cart", paths: ["a.ts"], changed: clock - 120_000 }] });
+    // For ben the branch is new on the board.
+    for (const p of [c.ana!, c.ben!]) hub.board.report(p, "shop", { items: [{ repo: "shop", branch: "cart", paths: ["a.ts"], changed: clock - 120_000 }] });
     expect(board()).toEqual([]);
   });
   it("shows a problem, does not follow redirects, and is off when switched off", async () => {
