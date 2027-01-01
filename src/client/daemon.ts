@@ -1260,9 +1260,12 @@ export class Daemon {
     if (p.always && a.tool === "start") throw new Error("To stop being asked about this person, change `trust` in config.toml.");
     if (p.always && (!isThread(a) || filesIn(a).length)) throw new Error("To always send a file without asking, add its exact name to `share` in config.toml.");
     const patterns = p.approve && p.always ? this.patternsFor(a, p.always) : [];
-    this.o.state.decide(p.id, p.approve ? "approved" : "refused");
+    // The run may continue as soon as the decision is saved, and then needs the OK for its files.
+    const files = p.approve && a.tool !== "attach" && filesIn(a).length > 0;
+    if (files) await this.carryOut(a, true, "").catch(this.later);
+    if (!this.o.state.decide(p.id, p.approve ? "approved" : "refused")) throw new Error(`Approval ${p.id} is no longer waiting.`);
     if (p.thread) this.o.state.allowThread(a.thread, this.messagesSeen(a), this.o.now() + this.o.config().approval_hours * 3600 * 1000);
-    await this.carryOut(a, p.approve, "The owner did not want to send it.").catch(this.later);
+    if (!files) await this.carryOut(a, p.approve, "The owner did not want to send it.").catch(this.later);
     void this.chat?.sync().catch(this.chatFailed);
     for (const pattern of patterns) this.o.state.addAlways(a.project, pattern);
     if (isThread(a)) void this.check(a.thread).catch((e) => this.o.log(`check: ${(e as Error).message}`));

@@ -8,9 +8,10 @@ import { perform } from "../src/client/tools.ts";
 import { ask, person, read, root, settled, until, use, useHub, type Person } from "./support.ts";
 
 describe("the client's own tools", () => {
-  const folder = mkdtempSync(join(tmpdir(), "agentpost-tools-"));
-  afterAll(() => rmSync(folder, { recursive: true, force: true }));
-  const outside = join(folder, "..", `outside-${Date.now()}.txt`);
+  const parent = mkdtempSync(join(tmpdir(), "agentpost-tools-"));
+  afterAll(() => rmSync(parent, { recursive: true, force: true }));
+  const folder = join(parent, "project");
+  const outside = join(parent, "outside.txt");
   mkdirSync(join(folder, "src/deep"), { recursive: true });
   writeFileSync(join(folder, "src/a.ts"), "one\nneedle here\nthree\n");
   writeFileSync(join(folder, "src/deep/b.js"), "needle too\n");
@@ -234,6 +235,11 @@ describe("an agent that cannot pause", () => {
     const { thread } = await ask(ana, "ben", "please", { wait: 0 });
     const a = await until(() => ben.state.pending()[0]);
     await until(() => ben.notices.length);
+    // The file is allowed before the decision is saved, because the run may continue right after that.
+    const { files } = ben.daemon as unknown as { files: { needsOk: (...a: unknown[]) => Promise<unknown> } };
+    const needsOk = files.needsOk.bind(files);
+    const during: unknown[] = [];
+    files.needsOk = async (...x) => (during.push(ben.state.approval(a.id)?.status), needsOk(...x));
     await ben.daemon.handle("approve", { id: a.id, approve: true });
     await until(async () => (await read(ana, thread.id)).messages.length === 2);
     await until(() => ben.state.session(thread.id)?.paused === false);
@@ -241,6 +247,7 @@ describe("an agent that cannot pause", () => {
     const t = await settled(ana, thread.id, "answered");
     expect(t.messages.at(-1)!.text).toContain("yes, that one");
     expect(t.messages.at(-1)!.text).not.toContain("approved");
+    expect(during[0]).toBe("pending");
   });
   it("never uses the number of an approval again", async () => {
     const { state } = await person("ana");
