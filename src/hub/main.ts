@@ -2,6 +2,7 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { parseArgs } from "node:util";
+import { badArgs, version } from "../shared/program.ts";
 import { Admin } from "./admin.ts";
 import { GitSync, parseRepo, parseTokens } from "./git-host.ts";
 import { buildServer } from "./server.ts";
@@ -26,7 +27,18 @@ const HELP = `agentpost-hub <command>
 Settings: AGENTPOST_DB (default ./data/hub.sqlite), PORT (8787), HOST (127.0.0.1),
 AGENTPOST_GIT_TOKENS (gitlab.example.com=token github.com=token)`;
 
-const { positionals, values } = parseArgs({ allowPositionals: true, options: { admin: { type: "boolean", default: false }, member: { type: "boolean", default: false }, kind: { type: "string" } } });
+const parse = () => {
+  try {
+    return parseArgs({ allowPositionals: true, options: {
+      admin: { type: "boolean", default: false }, member: { type: "boolean", default: false }, kind: { type: "string" },
+      help: { type: "boolean", short: "h", default: false }, version: { type: "boolean", default: false },
+    } });
+  } catch (e) {
+    console.error(badArgs(e, "agentpost-hub").message);
+    process.exit(1);
+  }
+};
+const { positionals, values } = parse();
 const [command, a, b] = positionals;
 const need = (...args: (string | undefined)[]) => {
   if (args.some((x) => x === undefined)) {
@@ -44,6 +56,11 @@ const open = () => {
 const tokens = () => parseTokens(process.env.AGENTPOST_GIT_TOKENS ?? "");
 const showInvite = (account: string, code: string) =>
   console.log(`Invite code for ${account} (works once, for 7 days):\n\n  ${code}\n`);
+
+if (values.help || values.version) {
+  console.log(values.help ? HELP : version());
+  process.exit(0);
+}
 
 try {
   switch (command) {

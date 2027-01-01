@@ -179,7 +179,7 @@ export class Daemon {
       } catch (e) {
         if (!this.stopping.signal.aborted) this.o.log(`connection: ${(e as Error).message}`);
         if (e instanceof HubRefusal && e.status === 401) {
-          this.tellOnce("signed-out", "Signed out", "The hub no longer accepts this device. Run: agentpost login");
+          this.tellOnce("signed-out", "Signed out", e.message);
           wait = 5 * 60_000;
         }
       }

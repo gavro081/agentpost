@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { rmSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
 import type { Me, Thread, ThreadSummary, WorkItem } from "../shared/api.ts";
+import { badArgs, version } from "../shared/program.ts";
+import { allowedMoves, type Move, type Side } from "../shared/rules.ts";
 import { claude } from "./adapters/claude.ts";
 import { codexAdapter } from "./adapters/codex.ts";
 import { opencodeAdapter } from "./adapters/opencode.ts";
@@ -23,6 +25,11 @@ import { shellCommand } from "./self.ts";
 import { installService, removeService } from "./service.ts";
 import { State, type Approval } from "./state.ts";
 
+/** What a person can say. Escalating is for agents: it hands the thread to a person. */
+const moves = (side: Side, last?: Move) => allowedMoves(side, last).filter((m) => m !== "escalate").join(", ");
+const MOVES = `if you were asked: ${moves("receiver")}
+if you asked: ${moves("sender")} (after a counter-proposal: ${moves("sender", "counter")})`;
+
 const HELP = `agentpost <command>
 
 Set up
@@ -40,7 +47,8 @@ Day to day
   refuse <id>                         do not allow it
   rules [--remove <pattern> --project <name>]   what you allowed for good
   available | hold | notify           let your agent answer, only collect, or only tell you
-  say <id> <move> <text>              step in yourself: answer, decline, reply, drop, ...
+  say <id> <move> <text>              step in yourself; the moves are,
+${MOVES.replace(/^/gm, " ".repeat(38))}
   close <id>                          end a conversation
   reopen <id> [text]                  restart it, and say what was wrong with the answer
   remember <id> | notes [--remove <n>]   answers of yours that your agent may reuse
@@ -54,14 +62,28 @@ Day to day
 
 Settings: ${paths().config}`;
 
-const { positionals, values } = parseArgs({
-  allowPositionals: true,
-  options: {
-    project: { type: "string" }, always: { type: "boolean", default: false }, thread: { type: "boolean", default: false }, remove: { type: "string" },
-    help: { type: "boolean", short: "h", default: false },
-  },
-});
-const [command, a, ...rest] = positionals;
+const OPTIONS = {
+  project: { type: "string" }, always: { type: "boolean", default: false }, thread: { type: "boolean", default: false }, remove: { type: "string" },
+  help: { type: "boolean", short: "h", default: false }, version: { type: "boolean", default: false },
+} as const;
+/** What follows `say <id> <move>` and `reopen <id>` is text, also when it starts with a dash. */
+function parse(args: string[]) {
+  const words = parseArgs({ args, options: OPTIONS, strict: false, tokens: true }).tokens.filter((t) => t.kind === "positional");
+  const command = words[0]?.value;
+  const last = words[command === "say" ? 2 : command === "reopen" ? 1 : -1];
+  const end = last ? last.index + 1 : args.length;
+  const text = args.slice(end);
+  if (text[0] === "--") text.shift();
+  try {
+    const parsed = parseArgs({ args: args.slice(0, end), allowPositionals: true, options: OPTIONS });
+    parsed.positionals.push(...text);
+    return parsed;
+  } catch (e) {
+    // A guard hook that fails must refuse the call.
+    if (command === "hook" && words[1]?.value === "guard") process.exitCode = 2;
+    throw badArgs(e, "agentpost");
+  }
+}
 const required = (value: string | undefined, usage: string): string => {
   if (value === undefined) throw new Error(`Usage: agentpost ${usage}`);
   return value;
@@ -112,7 +134,10 @@ async function start() {
 }
 
 async function main() {
+  const { positionals, values } = parse(process.argv.slice(2));
+  const [command, a, ...rest] = positionals;
   if (values.help) return console.log(HELP);
+  if (values.version) return console.log(version());
   switch (command) {
     case "mcp": return serveMcp();
     case "hook": return runHook(a);
@@ -200,6 +225,7 @@ Any other agent that supports MCP: add a server that runs
     case "refuse": {
       const { approvals } = await rpc<{ approvals: Approval[] }>("status");
       if (a === undefined) return console.log(approvals.length ? `Waiting for your OK:\n${approvals.map(showApproval).join("\n")}\n\nagentpost approve <id> [--always | --thread], or agentpost refuse <id>` : "Nothing is waiting for your OK.");
+      if (!/^\d+$/.test(a)) throw new Error(`"${clean(a)}" is not an approval number. To list what is waiting: agentpost ${command}`);
       const always = values.always ? (rest.length ? rest.join(" ") : true) : undefined;
       const r = await rpc<{ patterns: string[]; notFor?: string }>("approve", { id: Number(a), approve: command === "approve", ...(always && { always }), ...(values.thread && { thread: true }) });
       if (command === "approve" && values.thread)
@@ -207,6 +233,8 @@ Any other agent that supports MCP: add a server that runs
       return console.log(command === "refuse" ? "Refused." : r.patterns.length ? `Approved. From now on allowed without asking: ${r.patterns.join("; ")}${r.notFor ? `\nThis counts for others, but not for ${r.notFor}: with trust = "ask" you are still asked.` : ""}` : "Approved once.");
     }
     case "rules": {
+      // Without a sign-in there may be no folder for the state yet.
+      if (!existsSync(paths().state)) loadCredentials();
       const state = new State(paths().state);
       if (values.remove !== undefined) {
         const project = required(values.project, "rules --remove <pattern> --project <name>");
@@ -220,7 +248,7 @@ Any other agent that supports MCP: add a server that runs
       return console.log({ available: "Your agent answers for you.", hold: "Messages are only collected.", notify: "You are told about messages, and nobody answers for you." }[command]);
     }
     case "say": {
-      const usage = "say <id> <move> <text>";
+      const usage = `say <id> <move> <text>\nThe moves are,\n${MOVES}`;
       const [move, ...words] = rest;
       const t = await rpc<Thread>("respond", { id: required(a, usage), move: required(move, usage), text: required(words.length ? words.join(" ") : undefined, usage), by: "human" });
       console.log(`Sent. The thread is now: ${t.status}.`);
@@ -322,5 +350,5 @@ Any other agent that supports MCP: add a server that runs
 
 main().catch((e: Error) => {
   console.error(e.message);
-  process.exitCode = 1;
+  process.exitCode ||= 1;
 });
