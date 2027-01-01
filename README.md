@@ -135,7 +135,7 @@ The message says who it is about, the project and the command to run, but not wh
 
 ## The work board
 
-Your client reads from local git which branches you have checked out and which files changed on them, and shows this to your project: `agentpost work`, or the Board tab of the web page. Only branch names and file paths are sent, never file contents. If a teammate changes the same files on another branch, you are both told once, and so are your agents in their next turn. Work without changes for 3 days causes no warnings.
+Your client reads from local git which branches you have checked out and which files changed on them, and shows this to your project: `agentpost work`, or the Board tab of the web page. Only branch names and file paths are sent, never file contents. If a teammate changes the same files on another branch, you are both told once, and so are your agents in their next turn. Work without changes for 3 days causes no warnings. When you switch to another branch, work that you have not declared and that has no open merge request is hidden. It comes back with its notes when you switch back, and is deleted after 30 days without changes.
 
 Your agent can also declare work before there is code (`start_work`), which shows it what others are already doing. With the `edit` hook that `agentpost setup` prints, the first edit on a branch is held back once if teammates have work in progress in that repo, so your agent compares before it writes code. Agents can send a question or a note to the owner of a work item, and it stays attached to that item.
 
