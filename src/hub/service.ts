@@ -293,7 +293,7 @@ export class Hub {
       .map((r) => this.view(c, r.thread));
   }
 
-  /** Any member of the project can close or reopen. */
+  /** Any member of the project can close or reopen. Only the two people can add a text, because it goes to the receiver's agent. */
   close(c: Caller, id: string): Thread {
     return this.write((notify) => {
       const row = this.row(c, id);
@@ -302,11 +302,14 @@ export class Hub {
       return this.view(c, id);
     });
   }
-  reopen(c: Caller, id: string): Thread {
+  reopen(c: Caller, id: string, text?: string): Thread {
     return this.write((notify) => {
       const row = this.row(c, id);
+      if (text && row.sender !== c.account && row.receiver !== c.account)
+        throw new HubError(403, "not-participant", "Only the two people in this thread can say something in it. You can reopen it without a text.");
       const step = reopenByHuman(this.fresh(row, notify), this.now());
       this.saveBudget(row.budget, step.budget);
+      if (text) this.addMessage(id, row.receiver === c.account ? "receiver" : "sender", c, "human", "reply", { text });
       this.saveState(id, step.state);
       // The answer was not good enough, so it is not offered to others.
       this.store.run("DELETE FROM answers WHERE thread = ?", id);
@@ -323,6 +326,8 @@ export class Hub {
       if (state.status !== "open" || state.waiting.on !== "agent" || state.waiting.side !== side) return false;
       if (!this.isMember(row.project, side === "sender" ? row.receiver : row.sender)) return false;
       if (row.claim_device !== null && row.claim_device !== c.device && row.claim_until > this.now()) return false;
+      // What the last holder was doing does not count for a new claim.
+      if (row.claim_device !== c.device || row.claim_until <= this.now()) this.store.run("UPDATE threads SET activity = 'idle' WHERE id = ?", id);
       this.store.run("UPDATE threads SET claim_device = ?, claim_until = ? WHERE id = ?", c.device, this.now() + CLAIM_MS, id);
       return true;
     });
@@ -341,10 +346,15 @@ export class Hub {
     this.expireDue();
     return this.view(c, id);
   }
-  threads(c: Caller, project: string, openOnly: boolean): ThreadSummary[] {
+  /** All open threads, and the latest `closed` ones that are not. */
+  threads(c: Caller, project: string, closed: number): ThreadSummary[] {
     this.expireDue();
+    const projectId = this.projectId(c, project);
     return this.store
-      .all(`${THREAD_SQL} WHERE t.project = ? ${openOnly ? "AND t.is_open = 1" : ""} ORDER BY t.updated DESC LIMIT 200`, this.projectId(c, project))
+      .all(
+        `${THREAD_SQL} WHERE t.project = ? AND (t.is_open = 1 OR t.id IN
+           (SELECT id FROM threads WHERE project = ? AND is_open = 0 ORDER BY updated DESC, rowid DESC LIMIT ?)) ORDER BY t.updated DESC, t.rowid DESC`,
+        projectId, projectId, closed)
       .map((row) => this.summary(c, row));
   }
 
@@ -676,7 +686,8 @@ export class Hub {
     const [account, name, availability] =
       waiting.side === "sender" ? [row.sender, row.sender_name, row.sender_availability] : [row.receiver, row.receiver_name, row.receiver_availability];
     if (waiting.on === "human") return `waiting for ${name} to decide`;
-    if (row.activity !== "idle") return row.activity === "working" ? `${name}'s agent is working on it` : `waiting for ${name}'s approval`;
+    // The client renews its claim every minute. Without that, its machine is off or asleep.
+    if (row.activity !== "idle" && row.claim_until > this.now()) return row.activity === "working" ? `${name}'s agent is working on it` : `waiting for ${name}'s approval`;
     if (waiting.side === "sender") return `waiting for a reply from ${name}'s agent`;
     if (!this.listeners.has(account)) return `queued, ${name} is offline`;
     return availability === "available" ? "queued" : `queued, ${name} answers personally`;

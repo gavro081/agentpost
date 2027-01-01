@@ -78,7 +78,7 @@ export class HubClient {
   send = (project: string, body: SendInput) => this.call<SendResult>("POST", `/projects/${enc(project)}/threads`, body);
   move = (id: string, body: MoveInput) => this.call<Thread>("POST", `/threads/${enc(id)}/moves`, body);
   close = (id: string) => this.call<Thread>("POST", `/threads/${enc(id)}/close`);
-  reopen = (id: string) => this.call<Thread>("POST", `/threads/${enc(id)}/reopen`);
+  reopen = (id: string, text?: string) => this.call<Thread>("POST", `/threads/${enc(id)}/reopen`, text ? { text } : undefined);
   claim = async (id: string) => (await this.call<{ claimed: boolean }>("POST", `/threads/${enc(id)}/claim`)).claimed;
   setActivity = (id: string, activity: Activity) => this.call("PUT", `/threads/${enc(id)}/activity`, { activity });
 

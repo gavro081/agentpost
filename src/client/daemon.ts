@@ -246,7 +246,8 @@ export class Daemon {
     // An agent that is waiting gets it directly, and stops waiting right here.
     const waited = [...(this.waiters.get(id) ?? [])].map((f) => f(t)).includes(true);
     if (t.state.status === "closed") {
-      this.forget(id, t.messages.at(-1)!.side !== "receiver");
+      // The last message does not show who ended it: in a reopened thread it can be the earlier answer.
+      this.forget(id, !["answered", "declined"].includes(t.state.outcome));
       if (t.kind === "note" ? t.side === "receiver" : t.side === "sender" && !waited) this.announce(t);
       return;
     }
@@ -887,7 +888,7 @@ export class Daemon {
       }
       case "approve": return this.approve(p);
       case "close": return this.o.hub.close((await this.findThread(p.id)).id);
-      case "reopen": return this.o.hub.reopen((await this.findThread(p.id)).id);
+      case "reopen": return this.reopen(p);
       case "availability": {
         const me = await this.o.hub.setAvailability(p.availability);
         this.availability = me.availability;
@@ -1098,6 +1099,14 @@ export class Daemon {
     // The run may go on after its answer, but what was allowed for the question ends here.
     this.o.state.endThreadOk(id);
     if (t.side === "sender") this.o.state.markShown(t.id, t.updatedAt);
+    return t;
+  }
+
+  private async reopen(p: { id: string; text?: string }): Promise<Thread> {
+    this.refuseSecrets(p.text);
+    const text = p.text?.trim();
+    const t = await this.o.hub.reopen((await this.findThread(p.id)).id, text);
+    if (text && t.messages.at(-1)!.text !== text) throw new Error("The thread is open again, but your text was not saved, because the hub is too old for that.");
     return t;
   }
 
