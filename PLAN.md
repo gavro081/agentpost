@@ -207,7 +207,7 @@ A lightweight stand-in for tickets that agents keep up to date. It is **optional
 
 - An admin creates **projects** on the hub and adds people. One person can be in several.
 - Messages, files, work items and search results are visible only inside their project. The hub checks membership on every request.
-- **Accounts** have no passwords. An admin creates a one-time invite code, `agentpost login` exchanges it for a token, and each device has its own.
+- **Accounts** have no passwords. An admin creates a one-time invite code, `agentpost login` exchanges it for a token, and each device has its own. Signing in again on a machine replaces the device whose token it still has, and `agentpost logout` ends it.
 - **Two admin levels:** a server admin creates projects and accounts (the first is created by a command on the server). A project admin manages one project, as a role on their membership.
 - The database holds accounts, memberships with a role, and hashed tokens.
 - A small `.agentpost.toml` in a repo says which project it belongs to, so agents never have to choose.

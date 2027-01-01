@@ -49,6 +49,38 @@ describe("access", () => {
     expect(admin.revoke("ana", "laptop")).toBe(1);
     expect((await call("ana", "GET", "/me")).status).toBe(401);
   });
+  it("a device signs itself out, and another can take over its turn", async () => {
+    tokens.ben2 = admin.login(admin.invite("ben"), "laptop").token;
+    const id = (await send("ana", "ben", "q")).body.thread.id;
+    await call("ben", "POST", `/threads/${id}/claim`);
+    expect((await call("ben", "POST", "/sign-out")).status).toBe(200);
+    expect((await call("ben", "GET", "/me")).status).toBe(401);
+    expect((await call("ben2", "POST", `/threads/${id}/claim`)).body.claimed).toBe(true);
+  });
+  it("the same machine signed in again continues what the old device had", async () => {
+    const report = (who: string, items: object[]) => call(who, "PUT", "/projects/shop/work", { items });
+    const [ben2, desk] = [admin.login(admin.invite("ben"), "laptop").token, admin.login(admin.invite("ben"), "desk").token];
+    Object.assign(tokens, { ben2, desk });
+    const id = (await send("ana", "ben", "q")).body.thread.id;
+    await call("ben", "POST", `/threads/${id}/claim`);
+    const file = (await call("ben", "POST", "/projects/shop/files/request", { from: "ana", path: "a.json", reason: "" })).body.id;
+    await report("ben", [{ repo: "shop", branch: "a", paths: ["x.ts"], changed: clock }]);
+    expect((await call("ben", "POST", "/sign-out", { successor: ben2 })).status).toBe(200);
+    expect((await call("desk", "POST", `/threads/${id}/claim`)).body.claimed).toBe(false);
+    expect((await call("ben2", "POST", `/threads/${id}/claim`)).body.claimed).toBe(true);
+    expect((await call("ben2", "GET", `/transfers/${file}`)).body.forThisDevice).toBe(true);
+    // Undeclared work whose branch is gone is hidden, as if the old device had reported it.
+    expect((await call("ana", "GET", "/projects/shop/work")).body).toHaveLength(1);
+    await report("ben2", []);
+    expect((await call("ana", "GET", "/projects/shop/work")).body).toEqual([]);
+  });
+  it("hands nothing over to another account", async () => {
+    const id = (await send("ana", "ben", "q")).body.thread.id;
+    await call("ben", "POST", `/threads/${id}/claim`);
+    expect((await call("ben", "POST", "/sign-out", { successor: tokens.ana })).status).toBe(200);
+    expect(store.one("SELECT claim_device FROM threads WHERE id = ?", id)!.claim_device).toBe(null);
+    expect((await call("ana", "GET", "/me")).status).toBe(200);
+  });
   it("someone outside the project sees and does nothing in it", async () => {
     const id = (await send("ana", "ben", "secret plan?")).body.thread.id;
     const attempts = await Promise.all([

@@ -12,6 +12,8 @@ const files = z.array(z.string().max(100)).max(10).default([]);
 const path = z.string().min(1).max(1000);
 
 export const LoginBody = z.strictObject({ code: z.string().min(1).max(200), device: name });
+/** The token of a newer sign-in on the same machine, if there is one. */
+export const SignOutBody = z.strictObject({ successor: z.string().max(200).optional() });
 
 export const SendBody = z.strictObject({
   /** May be left out when `work` is set: it then goes to the owner of that work. */

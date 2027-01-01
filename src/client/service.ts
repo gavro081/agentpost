@@ -1,6 +1,6 @@
 // Starts the client when the owner signs in: a systemd user unit on Linux, a launchd agent on macOS.
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { loadConfig, loadCredentials, paths } from "./config.ts";
@@ -105,6 +105,13 @@ export async function installService() {
   await untilRunning();
 }
 
+/** Whether there is one for this home folder. Another one can belong to a client with other settings. */
+export function hasService(): boolean {
+  const mac = process.platform === "darwin";
+  if ((!mac && process.platform !== "linux") || !existsSync(serviceFile())) return false;
+  const log = resolve(paths().log);
+  return readFileSync(serviceFile(), "utf8").includes(mac ? `<string>${xml(log)}</string>` : `append:${log.replaceAll("%", "%%")}\n`);
+}
 /** Leaves a running client alone. Says whether there was a service. */
 export function removeService(): boolean {
   const file = serviceFile();

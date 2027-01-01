@@ -44,6 +44,20 @@ async function raw(base: string, token: string | undefined, method: string, path
 export const login = (hub: string, code: string, device: string) =>
   request<{ token: string; account: string }>(checkAddress(hub), undefined, "POST", "/login", { code, device });
 
+/**
+ * Ends a sign-in on its hub. Returns why that did not work, or nothing: one that is already gone counts as ended.
+ * `next` is the new sign-in of this machine. On the same hub it takes over what the old one was doing.
+ */
+export async function signOut(old: { hub: string; token: string }, next?: { hub: string; token: string }): Promise<string | undefined> {
+  try {
+    await new HubClient(old.hub, old.token).signOut(next?.hub === old.hub ? next.token : undefined);
+  } catch (e) {
+    if (!(e instanceof HubRefusal)) return `the hub could not be reached (${(e as Error).message})`;
+    if (e.code === "unauthorized") return;
+    return e.status === 404 ? "the hub has an older version, which cannot do this" : e.message;
+  }
+}
+
 const enc = encodeURIComponent;
 
 export class HubClient {
@@ -60,6 +74,7 @@ export class HubClient {
     return request<T>(this.base, this.token, method, path, body);
   }
   me = () => this.call<Me>("GET", "/me");
+  signOut = (successor?: string) => this.call("POST", "/sign-out", { successor });
   setAvailability = (availability: Availability) => this.call<Me>("PUT", "/me/availability", { availability });
   members = (project: string) => this.call<Member[]>("GET", `/projects/${enc(project)}/members`);
   setProfile = (project: string, profile: Profile) => this.call("PUT", `/projects/${enc(project)}/profile`, profile);
