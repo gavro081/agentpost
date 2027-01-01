@@ -44,13 +44,13 @@ export interface Person {
 export let app: FastifyInstance, admin: Admin, url: string, root: string;
 const people: Person[] = [];
 
-export async function person(name: string, project = "shop", device = "laptop"): Promise<Person> {
+export async function person(name: string, project = "shop", device = "laptop", state = new State(":memory:")): Promise<Person> {
   const { token } = admin.login(admin.invite(name), device);
   const folder = join(root, `${name}-${device}`, "shop");
   mkdirSync(folder, { recursive: true });
   execFileSync("git", ["init", "-q"], { cwd: folder });
   writeFileSync(join(folder, ".agentpost.toml"), `project = "${project}"\n`);
-  const p = { folder, runs: [], notices: [], pings: [], guardWorks: true, ownTools: false, version: "1", state: new State(":memory:") } as unknown as Person;
+  const p = { folder, runs: [], notices: [], pings: [], guardWorks: true, ownTools: false, version: "1", state } as unknown as Person;
   p.config = Config.parse({ projects: { [project]: { folders: [folder] } } });
   p.script = async (r, d) => void (await d.handle("respond", { run: r.run, move: "answer", text: "42", evidence: "a.ts:1" }));
   let sessions = 0;
