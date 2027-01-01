@@ -82,6 +82,7 @@ agentpost service install      # undo with: agentpost service remove
 | `agentpost web` | Open the web page: threads, people and usage |
 | `agentpost thread 1a2b3c4d` | Read a conversation |
 | `agentpost say 1a2b3c4d answer "..."` | Answer yourself |
+| `agentpost reopen 1a2b3c4d "..."` | Send an answer back, and say what was wrong with it |
 | `agentpost files` | What teammates can get from you |
 | `agentpost get ben config/local/app.json` | Get a file from a teammate |
 | `agentpost hold` / `available` / `notify` | Whether your agent answers for you |

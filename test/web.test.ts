@@ -76,6 +76,25 @@ describe("the page", () => {
     for (const path of [`/threads/${id}`, "/projects/shop/threads", "/projects/shop/members", "/projects/shop/usage"]) expect((await web("eve", "GET", path)).status).toBe(404);
     expect((await web("eve", "PUT", "/projects/shop/members/eve", { role: "admin" })).status).toBe(404);
   });
+  it("loads more closed threads on request, always with the open ones", async () => {
+    const open = await ask();
+    for (let i = 0; i < 5; i++) {
+      clock++;
+      await client("ben", "POST", "/projects/shop/threads", { to: "ana", kind: "note", text: `note ${i}` });
+    }
+    const list = async (closed: number) => (await web("eve", "GET", `/projects/shop/threads?closed=${closed}`)).body.map((t: { id: string; text: string }) => (t.id === open ? "open" : t.text));
+    admin.addMember("shop", "eve");
+    expect(await list(2)).toEqual(["note 4", "note 3", "open"]);
+    expect(await list(4)).toEqual(["note 4", "note 3", "note 2", "note 1", "open"]);
+    expect((await web("ana", "GET", "/projects/shop/threads?closed=x")).status).toBe(400);
+  });
+  it("reopens with a text", async () => {
+    const id = await ask();
+    await web("ben", "POST", `/threads/${id}/moves`, { move: "answer", text: "yes" });
+    expect((await web("ana", "POST", `/threads/${id}/reopen`, { text: "which one?" })).body.messages[2]).toMatchObject({ by: "human", author: "ana", text: "which one?" });
+    await web("ben", "POST", `/threads/${id}/moves`, { move: "answer", text: "that one" });
+    expect((await web("ana", "POST", `/threads/${id}/reopen`)).body.state.status).toBe("open");
+  });
   it("only admins manage a project, and one always stays", async () => {
     expect((await web("ben", "PUT", "/projects/shop/members/eve", { role: "member" })).status).toBe(403);
     expect((await web("ben", "PUT", "/projects/shop/features", { files: false, board: true })).status).toBe(403);

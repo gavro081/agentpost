@@ -1,7 +1,7 @@
 import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import { z } from "zod";
 import {
-  ActivityBody, AvailabilityBody, FeaturesBody, FileRequestBody, FileUpdateBody, LoginBody, MoveBody, ProfileBody, ReportBody, SendBody, SharedNamesBody, StartWorkBody, UpdateWorkBody, UploadQuery, UsageBody,
+  ActivityBody, AvailabilityBody, FeaturesBody, FileRequestBody, FileUpdateBody, LoginBody, MoveBody, ProfileBody, ReopenBody, ReportBody, SendBody, SharedNamesBody, StartWorkBody, UpdateWorkBody, UploadQuery, UsageBody,
 } from "../shared/api.ts";
 import { RuleError } from "../shared/rules.ts";
 import { Admin, HubError } from "./admin.ts";
@@ -11,6 +11,8 @@ import { servePage } from "./page.ts";
 
 const HEARTBEAT_MS = 20_000;
 const SWEEP_MS = 60_000;
+/** How many closed threads a list has if the caller does not say. */
+const CLOSED_THREADS = 200;
 const MAX_FILE = 25 * 1024 * 1024;
 
 declare module "fastify" {
@@ -71,14 +73,14 @@ export function buildServer(store: Store, now: () => number = Date.now): Fastify
       return { ok: true };
     });
     api.get("/projects/:project/threads", (req) =>
-      hub.threads(req.caller, project(req), (req.query as { all?: string }).all === undefined));
+      hub.threads(req.caller, project(req), (req.query as { all?: string }).all === undefined ? 0 : CLOSED_THREADS));
     api.post("/projects/:project/search", (req) =>
       hub.search(req.caller, project(req), z.strictObject({ text: z.string().max(8000) }).parse(req.body).text));
     api.post("/projects/:project/threads", (req) => hub.send(req.caller, project(req), SendBody.parse(req.body)));
     api.get("/threads/:id", (req) => hub.thread(req.caller, id(req)));
     api.post("/threads/:id/moves", (req) => hub.move(req.caller, id(req), MoveBody.parse(req.body)));
     api.post("/threads/:id/close", (req) => hub.close(req.caller, id(req)));
-    api.post("/threads/:id/reopen", (req) => hub.reopen(req.caller, id(req)));
+    api.post("/threads/:id/reopen", (req) => hub.reopen(req.caller, id(req), ReopenBody.parse(req.body ?? {}).text));
     api.post("/threads/:id/claim", (req) => ({ claimed: hub.claim(req.caller, id(req)) }));
     api.put("/threads/:id/activity", (req) => {
       hub.setActivity(req.caller, id(req), ActivityBody.parse(req.body).activity);
@@ -168,6 +170,7 @@ export function buildServer(store: Store, now: () => number = Date.now): Fastify
   const cookie = (req: FastifyRequest, value: string, seconds: number) =>
     `${COOKIE}=${value}; Path=/web; HttpOnly; SameSite=Strict; Max-Age=${seconds}${
       req.headers["x-forwarded-proto"] === "https" ? "; Secure" : ""}`;
+  const closed = z.object({ closed: z.coerce.number().int().min(0).default(CLOSED_THREADS) });
   const days = z.object({ days: z.coerce.number().int().min(1).max(366).default(30) });
 
   app.register(async (web) => {
@@ -189,14 +192,14 @@ export function buildServer(store: Store, now: () => number = Date.now): Fastify
     });
     web.get("/me", (req) => hub.me(req.caller));
     web.get("/projects/:project/members", (req) => hub.members(req.caller, project(req)));
-    web.get("/projects/:project/threads", (req) => hub.threads(req.caller, project(req), false));
+    web.get("/projects/:project/threads", (req) => hub.threads(req.caller, project(req), closed.parse(req.query).closed));
     web.get("/projects/:project/work", (req) => hub.board.list(req.caller, project(req)));
     web.get("/projects/:project/requests", (req) => hub.board.requests(req.caller, project(req)));
     web.get("/projects/:project/usage", (req) => hub.usage(req.caller, project(req), days.parse(req.query).days));
     web.get("/threads/:id", (req) => hub.thread(req.caller, id(req)));
     web.post("/threads/:id/moves", (req) => hub.move(req.caller, id(req), { ...MoveBody.parse(req.body), by: "human", files: [] }));
     web.post("/threads/:id/close", (req) => hub.close(req.caller, id(req)));
-    web.post("/threads/:id/reopen", (req) => hub.reopen(req.caller, id(req)));
+    web.post("/threads/:id/reopen", (req) => hub.reopen(req.caller, id(req), ReopenBody.parse(req.body ?? {}).text));
     const member = (req: FastifyRequest) => (req.params as { name: string }).name;
     web.put("/projects/:project/members/:name", (req) => {
       hub.setMember(req.caller, project(req), member(req), z.strictObject({ role: z.enum(["admin", "member"]) }).parse(req.body).role);

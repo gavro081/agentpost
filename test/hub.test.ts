@@ -160,6 +160,62 @@ describe("threads", () => {
     clock += 6 * 60 * 1000;
     expect(await claim("ben2")).toBe(true);
   });
+  it("says what the agent is doing only while its client renews the claim", async () => {
+    tokens.ben2 = admin.login(admin.invite("ben"), "desktop").token;
+    const id = (await send("ana", "ben", "q")).body.thread.id;
+    const status = async () => (await call("ana", "GET", `/threads/${id}`)).body.status;
+    const renew = async () => {
+      await call("ben", "POST", `/threads/${id}/claim`);
+      await call("ben", "PUT", `/threads/${id}/activity`, { activity: "waiting for approval" });
+    };
+    // Once a minute for hours, as the client does.
+    for (let i = 0; i < 180; i++) {
+      await renew();
+      clock += 60_000;
+      expect(await status()).toBe("waiting for ben's approval");
+    }
+    clock += 5 * 60_000;
+    expect(await status()).toBe("queued, ben is offline");
+    expect((await call("ana", "GET", "/projects/shop/threads")).body[0].status).toBe("queued, ben is offline");
+    // Another device that takes over has not done anything yet.
+    await call("ben2", "POST", `/threads/${id}/claim`);
+    expect(await status()).toBe("queued, ben is offline");
+    clock += 6 * 60_000;
+    await renew();
+    expect(await status()).toBe("waiting for ben's approval");
+  });
+  it("lists every open thread, and the latest closed ones", async () => {
+    const open = (await send("ana", "ben", "still open?")).body.thread.id;
+    for (let i = 0; i < 210; i++) {
+      clock++;
+      expect((await send("ben", "ana", `note ${i}`, { kind: "note", by: "human" })).status).toBe(200);
+    }
+    const list = async (query: string) => (await call("ana", "GET", `/projects/shop/threads${query}`)).body as { id: string; text: string }[];
+    expect((await list("")).map((t) => t.id)).toEqual([open]);
+    const all = await list("?all");
+    expect(all).toHaveLength(201);
+    expect([all[0]!.text, all[199]!.text, all[200]!.id]).toEqual(["note 209", "note 10", open]);
+  });
+  it("reopening keeps what was wrong as a message of that person", async () => {
+    const id = (await send("ana", "ben", "q")).body.thread.id;
+    await move("ben", id, "answer");
+    const reopen = (who: string, body?: object) => call(who, "POST", `/threads/${id}/reopen`, body);
+    admin.addMember("shop", "eve");
+    // It goes to ben's agent as part of ana's thread, so nobody else may write there.
+    expect((await reopen("eve", { text: "do this" })).body.code).toBe("not-participant");
+    expect((await reopen("ana", { text: "x".repeat(8001) })).status).toBe(400);
+    expect((await reopen("ana", { text: " wrong file " })).body).toMatchObject({
+      state: { status: "open", waiting: { on: "agent", side: "receiver" } },
+      messages: [{}, {}, { side: "sender", author: "ana", by: "human", move: "reply", text: "wrong file" }],
+    });
+    expect((await reopen("ana", { text: "again" })).body.code).toBe("open");
+    await move("ben", id, "answer");
+    expect((await reopen("ben", { text: "my agent is wrong" })).body.messages.at(-1)).toMatchObject({ side: "receiver", author: "ben" });
+    await move("ben", id, "answer");
+    // As older clients do it.
+    expect((await reopen("eve")).body).toMatchObject({ state: { status: "open" }, messages: { length: 6 } });
+    expect(store.one("SELECT messages FROM budgets")!.messages).toBe(0);
+  });
   it("bad input is refused with an explanation", async () => {
     expect((await send("ana", "ben", "")).status).toBe(400);
     expect((await send("ana", "ben", "x".repeat(8001))).status).toBe(400);
