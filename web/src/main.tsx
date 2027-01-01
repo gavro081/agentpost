@@ -76,10 +76,15 @@ function SignIn() {
   );
 }
 
+const loginCode = () => /^#login=([\w-]+)$/.exec(location.hash)?.[1];
+
 /** Exchanges the one-time code from `agentpost web`, and removes it from the address right away. */
 async function start() {
   const root = createRoot(document.getElementById("root")!);
-  const code = /^#login=([\w-]+)$/.exec(location.hash)?.[1];
+  // A link pasted into an open tab only changes the fragment. Starting over uses it as at page load,
+  // and leaves nothing of whoever was signed in before.
+  addEventListener("hashchange", () => { if (loginCode()) location.reload(); });
+  const code = loginCode();
   if (code) {
     history.replaceState(null, "", "/");
     try {

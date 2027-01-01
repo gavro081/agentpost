@@ -198,6 +198,10 @@ export function buildServer(store: Store, now: () => number = Date.now): Fastify
     web.post("/threads/:id/close", (req) => hub.close(req.caller, id(req)));
     web.post("/threads/:id/reopen", (req) => hub.reopen(req.caller, id(req)));
     const member = (req: FastifyRequest) => (req.params as { name: string }).name;
+    web.post("/projects/:project/members/:name", (req) => {
+      hub.addMember(req.caller, project(req), member(req));
+      return {};
+    });
     web.put("/projects/:project/members/:name", (req) => {
       hub.setMember(req.caller, project(req), member(req), z.strictObject({ role: z.enum(["admin", "member"]) }).parse(req.body).role);
       return { ok: true };
