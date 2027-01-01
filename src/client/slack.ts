@@ -86,7 +86,7 @@ export class Slack implements Chat {
       const a = this.current(m);
       if (a?.status === "pending") continue;
       // One that cannot be changed must not hold up the others.
-      await this.close(m, a ? { approved: "Approved", used: "Approved", refused: "Refused", expired: "Nobody answered in time" }[a.status] : "No longer needed").catch((e: Error) => {
+      await this.close(m, a ? { approved: "Approved", used: "Approved", refused: "Refused", expired: "Nobody answered in time", withdrawn: "No longer needed" }[a.status] : "No longer needed").catch((e: Error) => {
         this.o.log(`slack: ${e.message}`);
         if (/message_not_found|cant_update_message|channel_not_found|edit_window_closed|is_inactive/.test(e.message)) this.o.state.removeChatMessage(m.ts);
       });

@@ -177,7 +177,7 @@ describe("the owner's decision", () => {
   it("to send a file is carried out later if there is no connection", async () => {
     const [ana, ben] = [await person("ana"), await ignoring("ben")];
     put(ben, ".env", "A=1");
-    expect((await fetchFile(ana, ".env", 0.3)).state).toBe("asking");
+    await until(async () => (await fetchFile(ana, ".env", 0)).state === "asking");
     const failed = failOnce(ben, "sendFile");
     await ben.daemon.handle("approve", { id: ben.state.pending()[0]!.id, approve: true });
     expect(failed()).toBe(1);

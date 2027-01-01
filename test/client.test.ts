@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { RunRequest } from "../src/client/adapters/adapter.ts";
 import { addFolder, loadConfig } from "../src/client/config.ts";
-import type { Daemon } from "../src/client/daemon.ts";
+import type { Daemon, GuardAnswer } from "../src/client/daemon.ts";
 import { checkAddress } from "../src/client/hub.ts";
 import type { Thread } from "../src/shared/api.ts";
 import { admin, ask, person, read, root, settled, until, useHub, wants, type Script } from "./support.ts";
@@ -165,6 +165,106 @@ describe("approvals", () => {
     await ana.daemon.handle("close", { id: thread.id });
     await until(() => !ben.state.isThreadAllowed(thread.id, 1, 999));
   });
+  describe("when the teammate writes again first", () => {
+    const say = (p: Awaited<ReturnType<typeof person>>, id: string, move: string, text: string) => p.daemon.handle("respond", { id, move, text, by: "human" });
+    /** Like Claude: a call it stopped at is checked again before anything else. Then it wants another one. */
+    const asksAgain = (said: string[]): Script => async (r, d) => {
+      const guard = async (call: string, command: string) => (await d.handle("guard", { run: r.run, call, tool: "Bash", input: { command } })) as GuardAnswer;
+      for (const [call, command] of [["call-1", "deploy staging"], ["call-2", "deploy production"]] as const) {
+        const g = await guard(call, command);
+        said.push(`${call} ${g.decision}`);
+        if (g.decision === "defer") return { outcome: "paused", pausedAt: call };
+        if (g.decision === "allow") break;
+      }
+      await d.handle("respond", { run: r.run, move: "answer", text: "deployed", evidence: "x" });
+    };
+    it.each(["before", "after"])("the reply reaches the agent, and the approval from %s it does not count", async (when) => {
+      const [ana, ben] = [await person("ana"), await person("ben")];
+      const said: string[] = [];
+      ben.script = asksAgain(said);
+      const { thread } = await ask(ana, "ben", "deploy it", { wait: 0 });
+      const a = await until(() => ben.notices.some((n) => n.startsWith("Approve for")) && ben.state.pending()[0]);
+      await say(ben, thread.id, "clarify", "staging or production?");
+      if (when === "before") await ben.daemon.handle("approve", { id: a.id, approve: true });
+      await say(ana, thread.id, "reply", "production");
+      const b = await until(() => ben.state.pending().find((x) => x.call === "call-2"));
+      expect(said).toEqual(["call-1 defer", "call-1 deny", "call-2 defer"]);
+      expect(ben.runs[1]).toMatchObject({ session: "s1", prompt: expect.stringMatching(/staging or production\?[^]*production[^]*was not run/) });
+      await until(() => ben.notices.filter((n) => n.startsWith("Approve for")).length === 2);
+      await expect(ben.daemon.handle("approve", { id: a.id, approve: true })).rejects.toThrow(/ana wrote again/);
+      await ben.daemon.handle("approve", { id: b.id, approve: true });
+      await settled(ana, thread.id, "answered");
+      // The second pause is an ordinary one again.
+      expect(ben.runs[2]!.prompt).toBeUndefined();
+    });
+    it("what was approved and started, but interrupted, is not used again either", async () => {
+      const { state } = await person("ben");
+      const add = (call: string, tool: string) => {
+        state.addApproval({ id: "t", from: "ana", project: "shop", text: "" }, call, { tool, input: {} }, "", 1);
+        const { id } = state.approvalFor("t", call)!;
+        state.decide(id, "approved");
+        state.useApproval(id);
+      };
+      add("a", "Read");
+      add("b", "Bash");
+      expect(state.withdrawApprovals("t", ["Read"])).toBe(true);
+      // The second one keeps its own refusal, which says that it may have finished.
+      expect(["a", "b"].map((c) => state.approvalFor("t", c)!.status)).toEqual(["withdrawn", "used"]);
+    });
+    it("at the daily limit it waits, without trying again and again", async () => {
+      const [ana, ben] = [await person("ana"), await person("ben")];
+      ben.config.runs_per_day = 1;
+      ben.script = asksAgain([]);
+      const { thread } = await ask(ana, "ben", "deploy it", { wait: 0 });
+      await until(() => ben.notices.some((n) => n.startsWith("Approve for")));
+      await say(ben, thread.id, "clarify", "staging or production?");
+      await say(ana, thread.id, "reply", "production");
+      await until(() => ben.notices.some((n) => n.startsWith("Daily responder limit")));
+      const { thread: real } = ben.hub;
+      let asked = 0;
+      ben.hub.thread = (id) => { asked++; return real.call(ben.hub, id); };
+      await new Promise((r) => setTimeout(r, 200));
+      expect(asked).toBeLessThan(3);
+      expect(ben.runs).toHaveLength(1);
+    });
+  });
+  it("a run that was cancelled gets no permission any more", async () => {
+    const [ana, ben] = [await person("ana"), await person("ben")];
+    ben.config.approvals.allow.push("kubectl get pods");
+    ben.config.approvals.prompt = "everything is fine";
+    const said: GuardAnswer[] = [];
+    let decide!: () => void, end!: () => void;
+    const decided = new Promise<void>((r) => (decide = r)), ended = new Promise<void>((r) => (end = r));
+    let asked = false;
+    ben.script = async (r, d) => {
+      const guard = async (command: string) => void said.push((await d.handle("guard", { run: r.run, call: command, tool: "Bash", input: { command } })) as GuardAnswer);
+      const waiting = guard("kubectl get nodes");
+      await decided;
+      await guard("kubectl get pods");
+      await waiting;
+      await ended;
+    };
+    ben.adapter = {
+      name: "scripted", defaultModel: "haiku", version: async () => "1",
+      run: async (r) => (r.system.includes("automatic check")
+        ? (await ben.daemon.handle("guard", { run: r.run, call: "t", tool: "Read", input: {} }), { outcome: "paused", detail: "", usage: { input: 0, cached: 0, output: 0 } })
+        : (await ben.script(r, ben.daemon), { outcome: "done", detail: "", usage: { input: 0, cached: 0, output: 0 } })),
+      runWithBrokenGuard: async () => ({ outcome: "done", detail: "", usage: { input: 0, cached: 0, output: 0 } }),
+      ask: async () => { asked = true; await decided; return { text: "RUN", usage: { input: 0, cached: 0, output: 0 } }; },
+    };
+    await ask(ana, "ben", "x", { wait: 0 });
+    await until(() => asked);
+    const started = Date.now();
+    const stopping = ben.daemon.stop();
+    decide();
+    await until(() => said.length === 2);
+    expect(said).toEqual(Array(2).fill({ decision: "deny", reason: "This run was stopped." }));
+    expect(ben.state.pending()).toEqual([]);
+    // This agent does not end, and the client still does.
+    await stopping;
+    expect(Date.now() - started).toBeLessThan(10_000);
+    end();
+  }, 30_000);
   it("closing the thread withdraws the approval", async () => {
     const [ana, ben] = [await person("ana"), await person("ben")];
     ben.script = wants("kubectl get pods");
@@ -219,7 +319,11 @@ describe("review findings", () => {
   it("the daily limit and hold also apply to what is already queued", async () => {
     const [ana, ben] = [await person("ana"), await person("ben")];
     ben.config.runs_per_day = 1;
-    await Promise.all(["a", "b", "c"].map((q) => ask(ana, "ben", q, { wait: 0.4 })));
+    await Promise.all(["a", "b", "c"].map((q) => ask(ana, "ben", q, { wait: 0 })));
+    await until(() => ben.runs.length);
+    // All three are queued or done now. Wait until nothing is left.
+    await ben.daemon.checkAll();
+    await until(() => (ben.daemon as unknown as { busy: Map<string, unknown> }).busy.size === 0);
     expect(ben.runs).toHaveLength(1);
   });
   it("a continued conversation gets everything it missed", async () => {
