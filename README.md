@@ -22,7 +22,7 @@ docker exec agentpost agentpost-hub account-create ana     # prints an invite co
 docker exec agentpost agentpost-hub member-add shop ana
 ```
 
-Make at least one person in each project an admin with `member-add shop ana --admin`. They can then add people and switch features on or off on the web page.
+Make at least one person in each project an admin with `member-add shop ana --admin`. They can then add people and switch features on or off on the web page. `member-add` leaves someone who is already in the project as they are; `--admin` or `--member` changes their role. A project's last admin cannot be removed or made a member.
 
 Put a reverse proxy with HTTPS in front of it, and let it set `X-Forwarded-Proto`. Clients refuse plain HTTP, except to `localhost` (for example through `ssh -L 8787:localhost:8787 server`). Back up the `/data` volume.
 

@@ -52,14 +52,32 @@ export class Admin {
     this.store.run("INSERT INTO invites (hash, account, expires) VALUES (?, ?, ?)", hash(code), this.id("accounts", account), this.now() + INVITE_MS);
     return code;
   }
-  addMember(project: string, account: string, role: "admin" | "member" = "member") {
-    this.store.run(
-      "INSERT INTO memberships (project, account, role) VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET role = excluded.role",
-      this.id("projects", project), this.id("accounts", account), role,
-    );
+  /** Without a role, someone who is already in the project keeps theirs. Returns the role they had before. */
+  addMember(project: string, account: string, role?: "admin" | "member"): "admin" | "member" | undefined {
+    const p = this.id("projects", project), a = this.id("accounts", account);
+    return this.store.transaction(() => {
+      const before = this.role(p, a);
+      if (before === undefined) this.store.run("INSERT INTO memberships (project, account, role) VALUES (?, ?, ?)", p, a, role ?? "member");
+      else if (role !== undefined) this.store.run("UPDATE memberships SET role = ? WHERE project = ? AND account = ?", role, p, a);
+      if (before === "admin") this.keepAnAdmin(p);
+      return before;
+    });
   }
   removeMember(project: string, account: string) {
-    this.store.run("DELETE FROM memberships WHERE project = ? AND account = ?", this.id("projects", project), this.id("accounts", account));
+    const p = this.id("projects", project), a = this.id("accounts", account);
+    this.store.transaction(() => {
+      const before = this.role(p, a);
+      this.store.run("DELETE FROM memberships WHERE project = ? AND account = ?", p, a);
+      if (before === "admin") this.keepAnAdmin(p);
+    });
+  }
+  private role(project: number, account: number): "admin" | "member" | undefined {
+    return this.store.one("SELECT role FROM memberships WHERE project = ? AND account = ?", project, account)?.role;
+  }
+  /** Call it inside a transaction, after the change, so that refusing undoes it. */
+  private keepAnAdmin(project: number) {
+    if (!this.store.one("SELECT 1 FROM memberships WHERE project = ? AND role = 'admin'", project))
+      throw new HubError(409, "last-admin", "A project needs at least one admin.");
   }
   /** Its name is the last part of the address, which is also how clients name a checkout. */
   addRepo(project: string, r: HostRepo): string {
