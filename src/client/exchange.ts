@@ -24,6 +24,8 @@ export interface ExchangeOptions {
   now: () => number;
   log: (line: string) => void;
   tell: (key: string, title: string, body: string) => void;
+  /** Does one part of the periodic check. If it fails, that is logged and the others go on. */
+  step: (what: string, work: () => Promise<unknown>) => Promise<void>;
 }
 export interface FetchResult {
   state: Transfer["state"];
@@ -60,7 +62,7 @@ export class Exchange {
     return work;
   }
   async checkAll() {
-    for (const t of await this.o.hub.transfers()) await this.check(t.id).catch((e) => this.o.log(`file: ${(e as Error).message}`));
+    for (const t of await this.o.hub.transfers()) await this.o.step(`file ${t.id}`, () => this.check(t.id));
   }
 
   private async handle(id: string) {
@@ -232,14 +234,17 @@ export class Exchange {
 
   /** Publishes the names of shareable files, and tells people when a file they have was changed. */
   async publish(projects: string[]) {
-    for (const project of projects) await this.publishNames(project).catch((e) => this.o.log(`file names of ${project}: ${(e as Error).message}`));
+    for (const project of projects) await this.o.step(`file names of ${project}`, () => this.publishNames(project));
     const due = new Map<string, Given[]>();
     for (const g of this.o.state.givenSince(this.o.now() - DRIFT_MS)) {
-      if (!projects.includes(g.project) || !this.hasDrifted(g)) continue;
-      const key = `${g.project}\0${g.receiver}`;
-      due.set(key, [...(due.get(key) ?? []), g]);
+      if (!projects.includes(g.project)) continue;
+      await this.o.step(`changes of ${g.path}`, async () => {
+        if (!this.hasDrifted(g)) return;
+        const key = `${g.project}\0${g.receiver}`;
+        due.set(key, [...(due.get(key) ?? []), g]);
+      });
     }
-    for (const files of due.values()) await this.tellDrift(files).catch((e) => this.o.log(`change notice: ${(e as Error).message}`));
+    for (const files of due.values()) await this.o.step(`change notice for ${files[0]!.receiver} in ${files[0]!.project}`, () => this.tellDrift(files));
   }
   private async publishNames(project: string) {
     const names = (await listShared(forProject(this.o.config(), project).files))
