@@ -9,7 +9,7 @@ import { State } from "../src/client/state.ts";
 import { until } from "./support.ts";
 
 /** Speaks as much of Slack's Web API and Socket Mode as the client uses. */
-let server: Server, api: string, calls: { method: string; token: string; body: any }[], sockets: Duplex[], acks: string[], failing: string | undefined;
+let server: Server, api: string, calls: { method: string; token: string; body: any }[], sockets: Duplex[], acks: string[], failing: string | undefined, limited: boolean, logs: string[], delay: number;
 const settings = checkSlack({ user: "U123", app_token: "xapp-1", bot_token: "xoxb-1" });
 const frame = (text: string) => {
   const data = Buffer.from(text);
@@ -20,16 +20,18 @@ const emit = (message: object, socket = sockets.at(-1)!) => socket.write(frame(J
 
 let state: State, slack: Slack, decided: [number, boolean][];
 const start = () => new Slack({
-  settings, state, describe: describeCall, log: () => {}, api,
+  settings, state, describe: describeCall, log: (l) => void logs.push(l), api, waiting: () => state.pending(),
   decide: async (id, approve) => void (state.decide(id, approve ? "approved" : "refused"), decided.push([id, approve])),
 });
 beforeEach(async () => {
-  [calls, sockets, acks, decided, failing] = [[], [], [], [], undefined];
+  [calls, sockets, acks, decided, failing, limited, logs, delay] = [[], [], [], [], undefined, false, [], 0];
   server = createServer(async (req, res) => {
     let body = "";
     for await (const d of req) body += d;
     const method = req.url!.slice("/api/".length);
     calls.push({ method, token: req.headers.authorization!.slice(7), body: JSON.parse(body) });
+    if (delay) await new Promise((r) => setTimeout(r, delay));
+    if (limited && method === "chat.postMessage") return void res.writeHead(429, { "retry-after": "1" }).end(JSON.stringify({ ok: false, error: "ratelimited" }));
     const { port } = server.address() as AddressInfo;
     const extra = method === "apps.connections.open" ? { url: `ws://127.0.0.1:${port}/link` } : { channel: "D1", ts: `ts${calls.length}` };
     res.end(JSON.stringify(failing === method || (failing && failing === JSON.parse(body).ts) ? { ok: false, error: failing === method ? "invalid_auth" : "message_not_found" } : { ok: true, ...extra }));
@@ -100,7 +102,9 @@ it("an old message cannot approve a later call", async () => {
   click(ts);
   await until(() => calls.find((c) => c.method === "chat.update"));
   expect(decided).toEqual([]);
-  expect(JSON.stringify(calls.at(-1)!.body)).toContain("No longer needed");
+  expect(JSON.stringify(calls.find((c) => c.method === "chat.update")!.body)).toContain("No longer needed");
+  // The later call gets a message of its own.
+  await until(() => state.chatMessages().some((m) => m.approval === b.id));
   click("unknown");
   await until(() => posts().at(-1)!.body.text?.includes("already handled"));
   expect(decided).toEqual([]);
@@ -155,4 +159,58 @@ it("a message that is gone does not hold up the others", async () => {
   await slack.sync();
   expect(calls.filter((c) => c.method === "chat.update")).toHaveLength(2);
   expect(state.chatMessages()).toEqual([]);
+});
+
+it("sends an approval again that did not arrive, and only until it did", async () => {
+  const a = approval();
+  failing = "chat.postMessage";
+  await expect(slack.ask(a)).rejects.toThrow("invalid_auth");
+  await slack.sync();
+  await slack.sync();
+  expect(posts()).toHaveLength(3);
+  expect(logs).toEqual(["slack: Slack: chat.postMessage failed: invalid_auth"]);
+  failing = undefined;
+  await slack.sync();
+  await slack.sync();
+  await slack.ask(a);
+  expect(posts()).toHaveLength(4);
+  // Also after a restart of the client.
+  slack.stop();
+  slack = start();
+  await until(() => sockets.length === 2);
+  await slack.sync();
+  expect(posts()).toHaveLength(4);
+  expect(state.approval(a.id)).toEqual(a);
+  click(state.chatMessages()[0]!.ts);
+  await until(() => decided.length);
+  expect(decided).toEqual([[a.id, true]]);
+});
+it("overlapping attempts send one message", async () => {
+  const a = approval();
+  delay = 30;
+  await Promise.all([slack.ask(a), slack.sync(), slack.sync()]);
+  expect(posts()).toHaveLength(1);
+  expect(state.chatMessages()).toHaveLength(1);
+});
+it("does not send what was decided, withdrawn or has expired meanwhile", async () => {
+  const [a, b, c, d] = [approval("make a", 1), approval("make b", 2), approval("make c", 3), approval("make d", 4)];
+  state.decide(a.id, "approved");
+  state.decide(b.id, "expired");
+  state.forgetApproval(c.id);
+  for (const x of [a, b, c]) await slack.ask(x);
+  state.withdrawApprovals(d.thread, []);
+  await slack.ask(d);
+  await slack.sync();
+  expect(posts()).toEqual([]);
+});
+it("waits as long as Slack says after too many calls", async () => {
+  limited = true;
+  await expect(slack.ask(approval())).rejects.toThrow("too many calls");
+  limited = false;
+  await slack.sync();
+  expect(posts()).toHaveLength(1);
+  await new Promise((r) => setTimeout(r, 1000));
+  await slack.sync();
+  expect(posts()).toHaveLength(2);
+  expect(state.chatMessages()).toHaveLength(1);
 });

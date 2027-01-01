@@ -122,6 +122,8 @@ You can decide about approvals from your phone, through direct messages from a S
 2. Under *Basic Information*, create an app-level token with the scope `connections:write`. Under *Install App*, install it and copy the bot token.
 3. Copy your member ID from your Slack profile, and run `agentpost slack`.
 
+An approval that did not reach Slack is sent again at the next check, every minute. In rare cases you get the same one twice; only one of them counts.
+
 Only your own clicks count. Use one app per person and computer, because Slack gives each click to just one of an app's connections. The command or file name and the reason are sent to Slack, so your workspace's admins may be able to read them. If they seem to contain a secret, or are too long to show in full, the message has no buttons and you decide on your computer. `agentpost slack off` ends it.
 
 ## Pings in Discord
@@ -188,6 +190,8 @@ bob = "never"    # always declined
 ## Settings
 
 `~/.agentpost/config.toml`, all optional. Each `[table]` may be in the file only once. If it is already there, like the `[projects.shop]` that `agentpost add` writes, add the keys to it instead of pasting the table again. Settings that belong to no table, such as `runs_per_day`, go above the first one.
+
+A running client uses changes right away. If the file has a mistake, or is suddenly missing or empty, the client tells you once and keeps the last valid settings until it is fixed. `agentpost status` shows what is wrong.
 
 ```toml
 runs_per_day = 40
