@@ -1,6 +1,8 @@
 // When the client runs: real processes with a temporary home, a stand-in for Slack, and never the real systemd.
-import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -8,6 +10,7 @@ import { saveCredentials } from "../src/client/config.ts";
 import { callDaemon, serveLocal } from "../src/client/local.ts";
 import { cliCommand } from "../src/client/self.ts";
 import { plistText, unitText } from "../src/client/service.ts";
+import { saveDiscord } from "../src/client/discord.ts";
 import { saveSlack } from "../src/client/slack.ts";
 import { State } from "../src/client/state.ts";
 import { admin, root, url, useHub } from "./support.ts";
@@ -70,6 +73,92 @@ it("signing in again restarts a running client, and does not start one that was 
   expect((await cli(["login", url, admin.invite("ana")])).code).toBe(0);
   expect((await cli(["slack", "off"])).code).toBe(0);
   expect(await running()).toBe(false);
+}, 30_000);
+const devices = (name: string) => admin.list().accounts.find((x) => x.name === name)!.devices;
+const credentials = () => join(root, "home", "credentials.json");
+it("signing in again replaces this machine's device, and no other one with its name", async () => {
+  await cli(["login", url, admin.invite("ana")]);
+  const [name] = devices("ana");
+  admin.login(admin.invite("ana"), name!); // another machine
+  const old = readFileSync(credentials(), "utf8");
+  expect((await cli(["login", url, "wrong"])).code).toBe(1);
+  expect(readFileSync(credentials(), "utf8")).toBe(old);
+  expect(await cli(["login", url, admin.invite("ana")])).toMatchObject({ code: 0, err: "", out: expect.not.stringContaining("Warning") });
+  expect(devices("ana")).toEqual([name, name]);
+  expect((await cli(["login", url, admin.invite("ben")])).out).not.toContain("Warning");
+  expect([devices("ana"), devices("ben")]).toEqual([[name], [name]]);
+  expect((await cli(["status"])).out).toMatch(/^ben,/);
+}, 30_000);
+it("signs in and out with a hub that cannot revoke, and says so", async () => {
+  const old = createServer((req, res) => {
+    res.statusCode = req.url === "/login" ? 200 : 404;
+    res.end(JSON.stringify(req.url === "/login" ? { token: "t", account: "ana" } : { message: "Route not found", error: "Not Found", statusCode: 404 }));
+  });
+  await new Promise<void>((r) => old.listen(0, "127.0.0.1", r));
+  const address = `http://127.0.0.1:${(old.address() as AddressInfo).port}`;
+  try {
+    expect((await cli(["login", address, "x"])).out).not.toContain("Warning");
+    const again = await cli(["login", address, "x"]);
+    expect(again).toMatchObject({ code: 0, err: "" });
+    expect(again.out).toMatch(/still be valid: the hub has an older version.*\n.*agentpost-hub revoke ana .*sign in again/);
+    expect((await cli(["logout"])).out).toMatch(/could not be revoked: the hub has an older version/);
+    expect(existsSync(credentials())).toBe(false);
+    await cli(["login", address, "x"]);
+  } finally {
+    old.close();
+  }
+  const r = await cli(["logout"]);
+  expect(r).toMatchObject({ code: 0, err: "" });
+  expect(r.out).toMatch(/^Signed out ana\. The client/);
+  expect(r.out).toMatch(/still accept the token.*could not be reached/);
+  expect(existsSync(credentials())).toBe(false);
+}, 30_000);
+it("logout ends the device and the client, and keeps the rest", async () => {
+  signIn();
+  saveDiscord({ webhook: "https://discord.com/api/webhooks/1/x" });
+  expect((await cli(["status"])).code).toBe(0);
+  const r = await cli(["logout"]);
+  expect(r).toMatchObject({ code: 0, err: "" });
+  expect(r.out).toContain("The hub no longer accepts this device.");
+  expect(r.out).toContain(`still in ${join(root, "home")}.`);
+  expect(r.out).toMatch(/tokens for Discord.*agentpost discord off/);
+  expect(r.out).not.toContain("Warning");
+  expect([devices("ana"), await running(), existsSync(credentials())]).toEqual([[], false, false]);
+  expect(["state.sqlite", "discord.json"].every((f) => existsSync(join(root, "home", f)))).toBe(true);
+  expect((await cli(["status"])).err).toMatch(/Not signed in/);
+  expect((await cli(["logout"])).out).toBe("This machine is not signed in.\n");
+  writeFileSync(credentials(), "{");
+  expect((await cli(["logout"])).out).toMatch(/could not be read/);
+  expect(existsSync(credentials())).toBe(false);
+}, 30_000);
+it("adds, lists and removes folders", async () => {
+  signIn();
+  const [repo, plain] = [join(root, "my repo"), join(root, "plain")];
+  for (const d of [repo, plain]) mkdirSync(d);
+  execFileSync("git", ["init", "-q"], { cwd: repo });
+  const file = join(repo, ".agentpost.toml");
+  expect(await cli(["add", join(root, "none")])).toMatchObject({ code: 1, err: `There is no folder ${join(root, "none")}.\n` });
+  const first = await cli(["add", repo]);
+  expect(first.out).toContain(`To create one: agentpost add --init '${repo}'\n`);
+  expect(first.out).not.toContain("not in a git checkout");
+  expect(existsSync(file)).toBe(false);
+  const config = readFileSync(join(root, "home", "config.toml"), "utf8");
+  expect((await cli(["add", repo, "--init"])).out).toContain(`Created ${file}`);
+  expect(readFileSync(file, "utf8")).toBe('project = "shop"\n');
+  expect(readFileSync(join(root, "home", "config.toml"), "utf8")).toBe(config);
+  writeFileSync(file, 'project = "shop" # mine\n');
+  expect((await cli(["add", repo, "--init"])).out).toContain("left as it is");
+  expect(readFileSync(file, "utf8")).toContain("# mine");
+  expect((await cli(["add", repo])).out).not.toContain("--init");
+  expect((await cli(["add", plain])).out).toContain("Warning: this is not in a git checkout");
+  rmSync(plain, { recursive: true });
+  const list = (await cli(["status"])).out;
+  expect(list).toContain(`Your folders:\n  shop: ${repo}\n  shop: ${plain}  (missing; to remove it: agentpost remove ${plain})\n`);
+  expect(await cli(["remove", plain])).toMatchObject({ code: 0, err: "", out: `Your responder no longer answers questions about shop from ${plain}.\n` });
+  const again = await cli(["remove", plain]);
+  expect(again).toMatchObject({ code: 1, err: expect.stringContaining(`nothing was changed. These are:\n  shop: ${repo}\n`) });
+  expect((await cli(["remove", repo])).out).toContain("No folder is left for shop");
+  expect((await cli(["status"])).out).toContain("No folders added yet");
 }, 30_000);
 it("says that the settings are saved when the client does not start", async () => {
   const r = await cli(["slack"], [slack.app_token, slack.bot_token, slack.user]);
@@ -158,6 +247,23 @@ it.runIf(process.platform === "linux")("the service takes over from a running cl
   expect((await cli(["service", "remove"])).out).toContain("no service");
   expect((await cli(["stop"])).code).toBe(0);
   expect(await running()).toBe(false);
+}, 30_000);
+it.runIf(process.platform === "linux")("logout removes the service, but not one of another home folder", async () => {
+  signIn();
+  expect((await cli(["service", "install"])).code).toBe(0);
+  const text = readFileSync(unit(), "utf8");
+  writeFileSync(unit(), text.replaceAll(join(root, "home"), join(root, "other")));
+  expect((await cli(["logout"])).out).not.toContain("service");
+  expect(existsSync(unit())).toBe(true);
+  writeFileSync(unit(), text);
+  signIn();
+  expect((await cli(["logout"])).out).toContain("Its service was removed too.");
+  expect(existsSync(unit())).toBe(false);
+  writeFileSync(unit(), text);
+  signIn();
+  writeFileSync(join(root, "bin", "systemctl"), "#!/bin/sh\necho 'no bus' >&2\nexit 1\n");
+  expect((await cli(["logout"])).out).toMatch(/now fails whenever you sign in.*no bus\n.*agentpost service remove/);
+  expect([existsSync(credentials()), await running()]).toEqual([false, false]);
 }, 30_000);
 it.runIf(process.platform === "linux")("installs nothing where systemd does not answer", async () => {
   signIn();

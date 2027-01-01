@@ -1,7 +1,7 @@
 import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import { z } from "zod";
 import {
-  ActivityBody, AvailabilityBody, FeaturesBody, FileRequestBody, FileUpdateBody, LoginBody, MoveBody, ProfileBody, ReopenBody, ReportBody, SendBody, SharedNamesBody, StartWorkBody, UpdateWorkBody, UploadQuery, UsageBody,
+  ActivityBody, AvailabilityBody, FeaturesBody, FileRequestBody, FileUpdateBody, LoginBody, MoveBody, ProfileBody, ReopenBody, ReportBody, SendBody, SharedNamesBody, SignOutBody, StartWorkBody, UpdateWorkBody, UploadQuery, UsageBody,
 } from "../shared/api.ts";
 import { RuleError } from "../shared/rules.ts";
 import { Admin, HubError } from "./admin.ts";
@@ -63,6 +63,13 @@ export function buildServer(store: Store, now: () => number = Date.now): Fastify
     });
 
     api.get("/me", (req) => hub.me(req.caller));
+    api.post("/sign-out", (req) => {
+      const { successor } = SignOutBody.parse(req.body ?? {});
+      const next = successor === undefined ? undefined : hub.authenticate(successor);
+      // Another account gets nothing of this one.
+      admin.signOut(req.caller.device, next?.account === req.caller.account ? next.device : undefined);
+      return { ok: true };
+    });
     api.put("/me/availability", (req) => {
       hub.setAvailability(req.caller, AvailabilityBody.parse(req.body).availability);
       return hub.me(req.caller);
