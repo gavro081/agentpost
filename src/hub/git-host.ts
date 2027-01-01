@@ -129,8 +129,10 @@ export class GitSync {
   start(everyMs = 60_000): () => Promise<void> {
     // What was being sent when the hub stopped may have arrived, and is not sent twice.
     this.store.run("UPDATE comments SET state = 'failed' WHERE state = 'sending'");
-    const timer = setInterval(() => void this.sync(), everyMs);
-    void this.sync();
+    // A database error must not stop the hub. The next round tries again.
+    const round = () => void this.sync().catch((e) => this.o.log?.(`Could not sync with the Git hosts: ${(e as Error).message}`));
+    const timer = setInterval(round, everyMs);
+    round();
     return async () => {
       clearInterval(timer);
       this.stopping.abort();
@@ -144,7 +146,8 @@ export class GitSync {
   }
   private async syncAll() {
     const repos = this.store.all("SELECT r.*, p.features FROM repos r JOIN projects p ON p.id = r.project").filter((r) => this.hub.board.usesHost(r.features));
-    await Promise.all(repos.filter((r) => (this.pausedUntil.get(r.id) ?? 0) <= this.now()).map(async (r) => {
+    // All are waited for, also when one fails, so that none is still at work when the database is closed.
+    const done = await Promise.allSettled(repos.filter((r) => (this.pausedUntil.get(r.id) ?? 0) <= this.now()).map(async (r) => {
       try {
         await this.read(r);
         this.pausedUntil.delete(r.id);
@@ -158,6 +161,7 @@ export class GitSync {
         if (problem !== r.problem) this.o.log?.(`${r.origin}/${r.path}: ${problem}`);
       }
     }));
+    for (const d of done) if (d.status === "rejected") throw d.reason;
   }
 
   private async read(r: Row) {
