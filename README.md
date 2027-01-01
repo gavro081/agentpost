@@ -44,6 +44,8 @@ docker exec agentpost agentpost-hub repo-add shop https://gitlab.example.com/tea
 
 Needs Node 24 or newer, and Claude Code, Codex or OpenCode for answering.
 
+Desktop notifications on Linux need `notify-send` (the `libnotify-bin` package on Debian and Ubuntu). Without it, use `agentpost discord`, or set `notifications = false` in the settings.
+
 ```sh
 npm install && npm run build && npm install -g .
 
