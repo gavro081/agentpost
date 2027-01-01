@@ -319,7 +319,11 @@ describe("review findings", () => {
   it("the daily limit and hold also apply to what is already queued", async () => {
     const [ana, ben] = [await person("ana"), await person("ben")];
     ben.config.runs_per_day = 1;
-    await Promise.all(["a", "b", "c"].map((q) => ask(ana, "ben", q, { wait: 0.4 })));
+    await Promise.all(["a", "b", "c"].map((q) => ask(ana, "ben", q, { wait: 0 })));
+    await until(() => ben.runs.length);
+    // All three are queued or done now. Wait until nothing is left.
+    await ben.daemon.checkAll();
+    await until(() => (ben.daemon as unknown as { busy: Map<string, unknown> }).busy.size === 0);
     expect(ben.runs).toHaveLength(1);
   });
   it("a continued conversation gets everything it missed", async () => {
