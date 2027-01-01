@@ -33,6 +33,16 @@ const quote = (t: Thread, seq: number) => {
   return `<message from="${m.author}" type="${m.move === "open" ? t.kind : m.move}">\n${[m.text, ...extra].join("\n").replaceAll("</message", "< /message")}\n</message>`;
 };
 
+/** Set when a person was not content with an answer and reopened the thread. Only then does it go on after one. */
+const rejection = (t: Thread, continued = false): string => {
+  const at = t.messages.findLastIndex((m) => m.move === "answer" || m.move === "decline");
+  const later = t.messages.slice(at + 1);
+  // An agent that has posted since then was told in an earlier turn.
+  if (at < 0 || t.state.status === "closed" || (continued && later.some((m) => m.side === "receiver" && m.by === "agent"))) return "";
+  const why = later[0]?.move === "reply" ? `${later[0].author} says why in the message after it` : "they did not say why";
+  return `The earlier ${t.messages[at]!.move === "answer" ? "answer" : "refusal"} in this thread was rejected: a person read it and reopened the thread; ${why}. Do not just repeat it. Look into it again and find out what was wrong or missing. If it was right after all, show that with better evidence.`;
+};
+
 export function answerPrompt(
   t: Thread, folder: string, branch: string | undefined, crumbs: { folder: string; branch: string | null; prompt: string }[],
   notes: { question: string; answer: string; at: number }[] = [], elsewhere?: string,
@@ -40,6 +50,7 @@ export function answerPrompt(
   const work = crumbs.map((c) => `- ${c.folder}${c.branch ? ` (${c.branch})` : ""}: ${c.prompt}`).join("\n");
   return [
     t.messages.map((_, i) => quote(t, i)).join("\n"),
+    rejection(t),
     t.work && `It is about the owner's work on branch ${t.work.branch}${t.work.goal ? `: ${t.work.goal}` : ""}.`,
     `You are in ${folder}${branch ? `, on branch ${branch}` : ""}.`,
     // The name comes from the sender, so it is quoted.
@@ -78,7 +89,7 @@ export const decidedPrompt = (call: string, allowed: boolean, text: string) =>
 
 /** `handled` messages were already shown to this conversation. `withdrawn`: it stopped at a call that is not allowed any more. */
 export const continuePrompt = (t: Thread, handled: number, withdrawn = false) =>
-  `${t.messages.map((_, i) => i).slice(Math.min(handled, t.messages.length - 1)).map((i) => quote(t, i)).join("\n")}\n\n${
+  `${t.messages.map((_, i) => i).slice(Math.min(handled, t.messages.length - 1)).map((i) => quote(t, i)).join("\n")}\n\n${[rejection(t, true)].filter(Boolean).map((r) => `${r}\n`).join("")}${
     withdrawn ? "The call that waited for approval was not run, because this came first. Make it again if it is still right.\n" : ""}${
     t.messages.at(-1)!.move === "accept" ? "They accepted your counter-proposal. Carry it out, then call `respond` with the result." : "Continue, and call `respond` once."}`;
 

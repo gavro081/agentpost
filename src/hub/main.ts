@@ -14,7 +14,8 @@ const HELP = `agentpost-hub <command>
   project-create <project>
   account-create <account>             prints a one-time invite code
   invite <account>                     a new invite code, for another device
-  member-add <project> <account> [--admin]
+  member-add <project> <account> [--admin | --member]
+                                       --admin or --member changes the role of someone already in it
   member-remove <project> <account>
   repo-add <project> <web address> [--kind gitlab|github]
                                        show its merge requests on the work board
@@ -25,7 +26,7 @@ const HELP = `agentpost-hub <command>
 Settings: AGENTPOST_DB (default ./data/hub.sqlite), PORT (8787), HOST (127.0.0.1),
 AGENTPOST_GIT_TOKENS (gitlab.example.com=token github.com=token)`;
 
-const { positionals, values } = parseArgs({ allowPositionals: true, options: { admin: { type: "boolean", default: false }, kind: { type: "string" } } });
+const { positionals, values } = parseArgs({ allowPositionals: true, options: { admin: { type: "boolean", default: false }, member: { type: "boolean", default: false }, kind: { type: "string" } } });
 const [command, a, b] = positionals;
 const need = (...args: (string | undefined)[]) => {
   if (args.some((x) => x === undefined)) {
@@ -91,8 +92,12 @@ try {
     }
     case "member-add": {
       const [project, account] = need(a, b);
-      new Admin(open()).addMember(project!, account!, values.admin ? "admin" : "member");
-      console.log(`${account} is now ${values.admin ? "an admin" : "a member"} of ${project}.`);
+      if (values.admin && values.member) throw new Error("Use --admin or --member, not both.");
+      const role = values.admin ? "admin" : values.member ? "member" : undefined;
+      const before = new Admin(open()).addMember(project!, account!, role);
+      const titled = (r: string) => (r === "admin" ? "an admin" : "a member");
+      if (before === undefined || (role && role !== before)) console.log(`${account} is now ${titled(role ?? "member")} of ${project}.`);
+      else console.log(`${account} is already ${titled(before)} of ${project}. Nothing changed.${role ? "" : ` To change the role, use ${before === "admin" ? "--member" : "--admin"}.`}`);
       break;
     }
     case "member-remove": {

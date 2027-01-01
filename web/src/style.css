@@ -58,6 +58,8 @@ header + .problem { margin: 0.75rem 1.25rem; }
 .list a[aria-current] { background: var(--selected); }
 .list .row { font-size: 0.87rem; }
 .title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+.more { display: block; margin: 0.9rem 1.25rem; }
+.list .problem { margin: 0.9rem 1.25rem; }
 .detail { overflow-y: auto; }
 article { max-width: 50rem; padding: 1.25rem 1.75rem 3rem; }
 .back { display: none; }

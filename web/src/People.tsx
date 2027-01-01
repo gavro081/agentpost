@@ -18,12 +18,15 @@ export function People({ me, project, changed }: { me: Me; project: Me["projects
   if (!data) return <p className="center">{error ? error.message : "Loading…"}</p>;
   const act = async (method: string, path: string, body?: object) => {
     setProblem("");
+    let ok = true;
     try {
       await api(method, base + path, body);
     } catch (e) {
       setProblem((e as Error).message);
+      ok = false;
     }
     await Promise.all([reload(), changed()]);
+    return ok;
   };
   return (
     <main className="page">
@@ -51,7 +54,7 @@ export function People({ me, project, changed }: { me: Me; project: Me["projects
       </ul>
       {admin && (
         <>
-          <form className="row" onSubmit={(e) => { e.preventDefault(); void act("PUT", `/members/${enc(name.trim())}`, { role: "member" }); setName(""); }}>
+          <form className="row" onSubmit={(e) => { e.preventDefault(); void act("POST", `/members/${enc(name.trim())}`).then((ok) => { if (ok) setName(""); }); }}>
             <input aria-label="Account name" placeholder="Account name" required value={name} onChange={(e) => setName(e.target.value)} />
             <button>Add to project</button>
           </form>
