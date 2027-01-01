@@ -119,6 +119,45 @@ describe("approvals", () => {
     expect((await ask(ana, "ben", "two")).thread.status).toBe("answered");
     expect(ben.state.pending()).toHaveLength(0);
   });
+  it.each([
+    ["kubectl get secrets -n staging", true, /secrets\. To allow it once: agentpost approve \d+$/],
+    ["kubectl get secrets -n staging", "kubectl **", /looks like it contains secrets/],
+    ["kubectl delete x", true, /on your always-ask list/],
+    ["kubectl get $X", true, /shell syntax/],
+    ["kubectl get pods", "kubectl logs *", /"kubectl logs \*" does not cover all of it/],
+    ["kubectl get pods && helm list", "helm list", /does not cover all of it/],
+    ["psql -c 'select 1'", true, /contains a space/],
+  ])("always is refused when it would change nothing: %s, %s", async (command, always, why) => {
+    const [ana, ben] = [await person("ana"), await person("ben")];
+    ben.config.projects.shop!.approvals = { ask: ["kubectl delete **"] };
+    ben.script = wants(command);
+    const { thread } = await ask(ana, "ben", "x", { wait: 0 });
+    const { id } = await until(() => ben.state.pending()[0]);
+    await expect(ben.daemon.handle("approve", { id, approve: true, always })).rejects.toThrow(why);
+    expect([ben.state.allAlways(), ben.state.pending().length]).toEqual([[], 1]);
+    await ben.daemon.handle("approve", { id, approve: true });
+    await settled(ana, thread.id, "answered");
+  });
+  it("always counts together with what is already allowed", async () => {
+    const [ana, ben] = [await person("ana"), await person("ben")];
+    ben.config.approvals.allow = ["helm list"];
+    ben.state.addAlways("shop", "psql -l");
+    ben.script = wants("git status && psql -l && helm list && kubectl get pods");
+    await ask(ana, "ben", "one", { wait: 0 });
+    const { id } = await until(() => ben.state.pending()[0]);
+    expect(await ben.daemon.handle("approve", { id, approve: true, always: "kubectl get *" })).toMatchObject({ patterns: ["kubectl get *"] });
+    expect((await ask(ana, "ben", "two")).thread.status).toBe("answered");
+  });
+  it("always for someone with trust = ask is saved for the others, and says so", async () => {
+    const [ana, ben] = [await person("ana"), await person("ben")];
+    ben.config.trust = { ana: "ask" };
+    ben.script = wants("kubectl get pods");
+    await ask(ana, "ben", "x", { wait: 0 });
+    await ben.daemon.handle("approve", { id: (await until(() => ben.state.pending()[0])).id, approve: true });
+    const command = await until(() => ben.state.pending().find((a) => a.tool === "Bash"));
+    expect(await ben.daemon.handle("approve", { id: command.id, approve: true, always: true })).toMatchObject({ patterns: ["kubectl get pods"], notFor: "ana" });
+    expect(ben.state.always("shop")).toEqual(["kubectl get pods"]);
+  });
   it("for the whole thread means no more questions until the answer", async () => {
     const [ana, ben] = [await person("ana"), await person("ben")];
     ben.config.approvals.ask = ["kubectl delete **"];

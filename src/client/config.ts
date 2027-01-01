@@ -187,6 +187,8 @@ export function repoName(folder: string): string {
   const base = (remote || git(folder, "rev-parse", "--show-toplevel") || folder).replace(/\/+$/, "").split(/[/:\\]/).pop()!;
   return base.replace(/\.git$/, "") || "repo";
 }
+/** Git hosts ignore case in names, so two checkouts may spell the same repo differently. */
+export const sameRepo = (folder: string, repo: string) => repoName(folder).toLowerCase() === repo.toLowerCase();
 
 /** From `.agentpost.toml` in the folder or above it, or else from the added folders. */
 export function projectOf(cwd: string, config: Config): string | undefined {

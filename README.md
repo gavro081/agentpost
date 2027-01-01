@@ -22,7 +22,7 @@ docker exec agentpost agentpost-hub account-create ana     # prints an invite co
 docker exec agentpost agentpost-hub member-add shop ana
 ```
 
-Make at least one person in each project an admin with `member-add shop ana --admin`. They can then add people and switch features on or off on the web page.
+Make at least one person in each project an admin with `member-add shop ana --admin`. They can then add people and switch features on or off on the web page. `member-add` leaves someone who is already in the project as they are; `--admin` or `--member` changes their role. A project's last admin cannot be removed or made a member.
 
 Put a reverse proxy with HTTPS in front of it, and let it set `X-Forwarded-Proto`. Clients refuse plain HTTP, except to `localhost` (for example through `ssh -L 8787:localhost:8787 server`). Back up the `/data` volume.
 
@@ -82,6 +82,7 @@ agentpost service install      # undo with: agentpost service remove
 | `agentpost web` | Open the web page: threads, people and usage |
 | `agentpost thread 1a2b3c4d` | Read a conversation |
 | `agentpost say 1a2b3c4d answer "..."` | Answer yourself |
+| `agentpost reopen 1a2b3c4d "..."` | Send an answer back, and say what was wrong with it |
 | `agentpost files` | What teammates can get from you |
 | `agentpost get ben config/local/app.json` | Get a file from a teammate |
 | `agentpost hold` / `available` / `notify` | Whether your agent answers for you |
@@ -145,7 +146,7 @@ A project admin can switch the board off on the web page. Clients then report no
 
 ## Asking less often
 
-- **Allow lists:** `agentpost approve 3 --always` or the `allow` list in the settings.
+- **Allow lists:** `agentpost approve 3 --always` or the `allow` list in the settings. Your `ask` list and the check for secrets come first. If the command would still ask because of them, `--always` saves nothing and tells you why.
 - **For one question:** `agentpost approve 3 --thread` also allows the other commands your agent needs for it, including ones that change things. It ends with the next message in the thread, or after `approval_hours`. Your `ask` list, secrets, files outside the project and commands the guard cannot read still ask.
 - **In your own words:** with `prompt` set, a small model decides about commands that are on no list. It never overrides the `ask` list or the check for secrets, and asks you when unsure. If your settings already have an `[approvals]` table, add the line to that one.
 
@@ -162,6 +163,8 @@ A project admin can switch the board off on the web page. Clients then report no
 ## Requests, and what you offer
 
 A `request` asks someone's agent to do something. If files have to change, it works in a separate worktree and leaves the result on a local branch `agentpost/<id>` for the owner to look at. Commands still need the owner's OK.
+
+Every message names the repo it was sent from. If you have not added a folder of that repo, a request goes to you instead of your agent. Add the folder with `agentpost add`, then close and reopen the thread. A question is still answered from another of the project's folders, and the answer says so. Repos are compared by the name in the `origin` address, or else the folder's name.
 
 For things people ask for often, define a **named action**. It runs directly, with no agent and no approval, because defining it was the approval:
 

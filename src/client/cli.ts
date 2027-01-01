@@ -41,7 +41,8 @@ Day to day
   rules [--remove <pattern> --project <name>]   what you allowed for good
   available | hold | notify           let your agent answer, only collect, or only tell you
   say <id> <move> <text>              step in yourself: answer, decline, reply, drop, ...
-  close <id> | reopen <id>            end or restart a conversation
+  close <id>                          end a conversation
+  reopen <id> [text]                  restart it, and say what was wrong with the answer
   remember <id> | notes [--remove <n>]   answers of yours that your agent may reuse
   usage [days]                        responder runs and tokens, 30 days by default
   work                                what everyone is working on
@@ -200,10 +201,10 @@ Any other agent that supports MCP: add a server that runs
       const { approvals } = await rpc<{ approvals: Approval[] }>("status");
       if (a === undefined) return console.log(approvals.length ? `Waiting for your OK:\n${approvals.map(showApproval).join("\n")}\n\nagentpost approve <id> [--always | --thread], or agentpost refuse <id>` : "Nothing is waiting for your OK.");
       const always = values.always ? (rest.length ? rest.join(" ") : true) : undefined;
-      const r = await rpc<{ patterns: string[] }>("approve", { id: Number(a), approve: command === "approve", ...(always && { always }), ...(values.thread && { thread: true }) });
+      const r = await rpc<{ patterns: string[]; notFor?: string }>("approve", { id: Number(a), approve: command === "approve", ...(always && { always }), ...(values.thread && { thread: true }) });
       if (command === "approve" && values.thread)
         return console.log("Approved, and so are other commands for this question until it is answered, also ones that change things. Your always-ask list, secrets, files outside the project and commands that cannot be checked still ask.");
-      return console.log(command === "refuse" ? "Refused." : r.patterns.length ? `Approved. From now on allowed without asking: ${r.patterns.join("; ")}` : "Approved once.");
+      return console.log(command === "refuse" ? "Refused." : r.patterns.length ? `Approved. From now on allowed without asking: ${r.patterns.join("; ")}${r.notFor ? `\nThis counts for others, but not for ${r.notFor}: with trust = "ask" you are still asked.` : ""}` : "Approved once.");
     }
     case "rules": {
       const state = new State(paths().state);
@@ -310,7 +311,7 @@ Any other agent that supports MCP: add a server that runs
       return console.log(r.local ? `Saved at ${r.local}` : r.state === "refused" || r.state === "expired" ? `Not sent: ${r.reason || r.state}` : "It is not here yet. You get a notification when it arrives.");
     }
     case "close": case "reopen": {
-      const t = await rpc<Thread>(command, { id: required(a, `${command} <id>`) });
+      const t = await rpc<Thread>(command, { id: required(a, `${command} <id>${command === "reopen" ? " [text]" : ""}`), ...(command === "reopen" && rest.length && { text: rest.join(" ") }) });
       return console.log(`${short(t.id)} is now: ${t.status}.`);
     }
     default:

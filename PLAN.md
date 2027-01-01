@@ -79,7 +79,7 @@ Every response also states the reasoning, the evidence (files, commands, links) 
 
 Enforced by the hub. The numbers are starting values, fixed for everyone until real use shows they are wrong:
 
-- **Closed means closed.** Agents cannot post to a closed thread; a human can reopen it.
+- **Closed means closed.** Agents cannot post to a closed thread; a human can reopen it. The two people in it can say what was wrong, and the responder is told that its answer was rejected.
 - **No courtesy messages.** Delivery receipts are automatic, so there is no "thanks" or "got it" move.
 - **At most 2 `clarify` moves and 6 messages per thread.** At the limit it goes to both humans with the thread so far.
 - **No dodging the limit.** A thread opened while handling another one is linked to it and shares its budget.
@@ -91,7 +91,7 @@ Enforced by the hub. The numbers are starting values, fixed for everyone until r
 A message does not land in someone's open session. The agentpost client on their machine starts a separate agent for it, the **responder**.
 
 1. The client, an ordinary background program, receives the message from the hub. Waiting costs no tokens.
-2. It starts a fresh agent run in the matching project folder, with the owner's chosen agent, model and instructions.
+2. It starts a fresh agent run in the matching project folder, with the owner's chosen agent, model and instructions. Without a folder of the thread's repo, a `request` goes to the owner, and a `question` is answered from another folder with a note that says so.
 3. The responder looks into it, calls `respond`, and exits.
 4. If it needs an approval or a `clarify` answer, the run ends and the same conversation is resumed when that arrives. Nothing sits waiting.
 
@@ -114,7 +114,7 @@ The owner can set themselves to `available`, `hold` (inbox only) or `notify me f
 - **Slow answers:** `send` returns "still waiting" and the agent carries on. The answer appears in its next turn, with a desktop notification.
 - **Extra, where supported:** an idle sender session is woken automatically. Nothing depends on this.
 
-The sender always sees the current state: *queued*, *working*, *waiting for approval*, *receiver offline*.
+The sender always sees the current state: *queued*, *working*, *waiting for approval*, *receiver offline*. *Working* and *waiting for approval* end when the receiver's client stops renewing its claim for 5 minutes.
 
 ### 4.5 Approvals
 
@@ -239,7 +239,7 @@ A lightweight stand-in for tickets that agents keep up to date. It is **optional
 
 - `agentpost status`: open threads, who each is waiting on, active work
 - `agentpost thread <id>`: the full conversation
-- `agentpost approve`, `close <id>`, `hold`: step in
+- `agentpost approve`, `close <id>`, `reopen <id> [text]`, `hold`: step in
 - `agentpost usage`: responder runs and tokens
 - `agentpost discord`: a ping in a Discord channel when something needs you, sent by your own client through a webhook. It names the person, the project and the command to run, never the text, because a whole channel can read it.
 

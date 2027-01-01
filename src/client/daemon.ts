@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { ProfileBody, type Availability, type Me, type MoveInput, type SendInput, type Thread, type ThreadSummary } from "../shared/api.ts";
 import type { Adapter, RunRequest, RunResult } from "./adapters/adapter.ts";
 import { buildCommand, describeParameter, runAction } from "./actions.ts";
-import { configReader, forProject, git, inside, projectOf, repoName, trustIn, type Config } from "./config.ts";
+import { configReader, forProject, git, inside, projectOf, repoName, sameRepo, trustIn, type Config } from "./config.ts";
 import { exactPatterns, judge, skipSecrets, targetOf, type ToolCall, type Verdict } from "./guard.ts";
 import { Exchange, type Uploaded } from "./exchange.ts";
 import { listShared } from "./files.ts";
@@ -15,14 +15,15 @@ import type { Ping } from "./discord.ts";
 import type { Reply } from "./local.ts";
 import { MISSING, type Notify } from "./notify.ts";
 import {
-  JUDGE_SYSTEM, NO_CALLS_LEFT, WAITING, answerPrompt, continuePrompt, decidedPrompt, describeFirstEdit, describeOverlap, describeReceived, describeThread, judgePrompt, systemPrompt,
+  JUDGE_SYSTEM, NO_CALLS_LEFT, WAITING, answerPrompt, continuePrompt, decidedPrompt, describeElsewhere, describeFirstEdit, describeOverlap, describeReceived, describeThread, judgePrompt, noFolderFor, systemPrompt,
 } from "./prompts.ts";
+import { TEXT_LIMIT } from "../shared/api.ts";
 import { duplicateKey, isSimilar, keywords } from "../shared/rules.ts";
 import { findSecret, looksSecretPath } from "./secrets.ts";
 import type { Approval, State, Usage } from "./state.ts";
 import { OWN_TOOLS, perform } from "./tools.ts";
 import { checkouts, currentWork } from "./work.ts";
-import { closeWorkspace, hasWorkspace, openWorkspace, type Workspace } from "./workspace.ts";
+import { closeWorkspace, hasWorkspace, openWorkspace, workspaceOf, type Workspace } from "./workspace.ts";
 
 const CHECK_MS = 60_000;
 /** A file that is just being saved can look broken for a moment. */
@@ -39,6 +40,8 @@ interface ActiveRun {
   folder: string;
   project: string;
   workspace?: Workspace;
+  /** The repo of the folder, when the thread belongs to another one. */
+  elsewhere?: string;
   /** Used to prove that the guard works. */
   test?: { asked: boolean };
   /** For agents with our tools: the call that waits for the owner, and how many calls were made. */
@@ -310,7 +313,8 @@ export class Daemon {
     // An agent that is waiting gets it directly, and stops waiting right here.
     const waited = [...(this.waiters.get(id) ?? [])].map((f) => f(t)).includes(true);
     if (t.state.status === "closed") {
-      this.forget(id, t.messages.at(-1)!.side !== "receiver");
+      // The last message does not show who ended it: in a reopened thread it can be the earlier answer.
+      this.forget(id, !["answered", "declined"].includes(t.state.outcome));
       if (t.kind === "note" ? t.side === "receiver" : t.side === "sender" && !waited) this.announce(t);
       return;
     }
@@ -413,9 +417,13 @@ export class Daemon {
     }
     if (t.action) return this.inFolder("", t.id, (cancelled) => this.runAction(t, cancelled));
     const session = this.o.state.session(t.id);
-    if ((!session?.paused || movedOn) && this.capReached()) return;
     const { folders } = forProject(config, t.project);
-    const folder = session?.folder ?? folders.find((f) => repoName(f) === t.repo) ?? folders[0];
+    const { repo } = t;
+    const folder = session?.folder ?? (repo ? folders.find((f) => repoName(f) === repo) ?? folders.find((f) => sameRepo(f, repo)) : undefined) ?? folders[0];
+    // A question can still be answered from another repo, if it says so. Work there would be in the wrong place.
+    if (folder && repo && t.kind === "request" && !sameRepo(folder, repo))
+      return this.inFolder("", t.id, () => this.answer(t.id, "escalate", noFolderFor(this.o.account, t)));
+    if ((!session?.paused || movedOn) && this.capReached()) return;
     if (!folder)
       return this.tellOnce(key, `Question from ${t.from}`, `No folder is set for ${t.project}, so nobody can answer. Run in your checkout: agentpost add .`);
 
@@ -551,7 +559,8 @@ export class Daemon {
     const run = randomUUID();
     const signal = AbortSignal.any([cancelled, AbortSignal.timeout(RUN_LIMIT_MS)]);
     const workspace = t.kind === "request" ? await openWorkspace(folder, id) : undefined;
-    const active: ActiveRun = { thread: t, folder, project: t.project, signal, calls: 0, budget: responder.turns_per_run * 2, ...(workspace && { workspace }) };
+    const elsewhere = t.repo && !sameRepo(folder, t.repo) ? repoName(folder) : undefined;
+    const active: ActiveRun = { thread: t, folder, project: t.project, signal, calls: 0, budget: responder.turns_per_run * 2, ...(workspace && { workspace }), ...(elsewhere && { elsewhere }) };
     this.runs.set(run, active);
     await this.renew(id, "working");
     const keepClaim = setInterval(() => void this.renew(id, "working"), CHECK_MS);
@@ -572,7 +581,7 @@ export class Daemon {
         ...(session && { session: session.session }),
         ...(decided && { prompt: decided.prompt }),
         ...(!afterApproval && {
-          prompt: session ? continuePrompt(t, session.handled, movedOn && this.o.state.latestApproval(id)?.status === "withdrawn") : answerPrompt(t, folder, git(folder, "branch", "--show-current"), this.o.state.breadcrumbs(t.project, started - BREADCRUMB_MS), this.usefulNotes(t)),
+          prompt: session ? continuePrompt(t, session.handled, movedOn && this.o.state.latestApproval(id)?.status === "withdrawn") : answerPrompt(t, folder, git(folder, "branch", "--show-current"), this.o.state.breadcrumbs(t.project, started - BREADCRUMB_MS), this.usefulNotes(t), elsewhere),
         }),
     };
     // What was approved can be the answer itself, and then there is nothing left to do.
@@ -956,7 +965,7 @@ export class Daemon {
       }
       case "approve": return this.approve(p);
       case "close": return this.o.hub.close((await this.findThread(p.id)).id);
-      case "reopen": return this.o.hub.reopen((await this.findThread(p.id)).id);
+      case "reopen": return this.reopen(p);
       case "availability": {
         const me = await this.o.hub.setAvailability(p.availability);
         this.availability = me.availability;
@@ -1157,7 +1166,9 @@ export class Daemon {
     if (p.run && !active) throw new Error("This run is not known to agentpost.");
     const thread = active?.thread ?? (await this.findThread(p.id));
     const { id } = thread;
-    const { move, text, reasoning, evidence, next } = p;
+    const { move, text, reasoning, next } = p;
+    // First, because long evidence is cut off in some places.
+    const evidence = active?.elsewhere ? `${describeElsewhere(thread.repo!, active.elsewhere)}\n${p.evidence ?? ""}`.trim().slice(0, TEXT_LIMIT) : p.evidence;
     const { ids: files, sent } = await this.attach(p.files, active?.folder ?? p.cwd ?? "/", thread.project, this.other(thread), active ? "agent" : (p.by ?? "agent"), active !== undefined);
     const t = await this.o.hub.move(id, {
       move, text, files, by: active ? "agent" : (p.by ?? "agent"),
@@ -1167,6 +1178,14 @@ export class Daemon {
     // The run may go on after its answer, but what was allowed for the question ends here.
     this.o.state.endThreadOk(id);
     if (t.side === "sender") this.o.state.markShown(t.id, t.updatedAt);
+    return t;
+  }
+
+  private async reopen(p: { id: string; text?: string }): Promise<Thread> {
+    this.refuseSecrets(p.text);
+    const text = p.text?.trim();
+    const t = await this.o.hub.reopen((await this.findThread(p.id)).id, text);
+    if (text && t.messages.at(-1)!.text !== text) throw new Error("The thread is open again, but your text was not saved, because the hub is too old for that.");
     return t;
   }
 
@@ -1240,15 +1259,30 @@ export class Daemon {
     if (p.thread && (!p.approve || p.always || !isThread(a))) throw new Error("--thread only goes with approving a question or request, without --always.");
     if (p.always && a.tool === "start") throw new Error("To stop being asked about this person, change `trust` in config.toml.");
     if (p.always && (!isThread(a) || filesIn(a).length)) throw new Error("To always send a file without asking, add its exact name to `share` in config.toml.");
-    const patterns = p.approve && p.always ? (typeof p.always === "string" ? [p.always] : exactPatterns(a, this.folderOf(a.thread) ?? "/")) : [];
-    if (!patterns) throw new Error("This command cannot be allowed for good, because it contains shell syntax. Approve it once instead.");
+    const patterns = p.approve && p.always ? this.patternsFor(a, p.always) : [];
     this.o.state.decide(p.id, p.approve ? "approved" : "refused");
     if (p.thread) this.o.state.allowThread(a.thread, this.messagesSeen(a), this.o.now() + this.o.config().approval_hours * 3600 * 1000);
     await this.carryOut(a, p.approve, "The owner did not want to send it.").catch(this.later);
     void this.chat?.sync().catch(this.chatFailed);
     for (const pattern of patterns) this.o.state.addAlways(a.project, pattern);
     if (isThread(a)) void this.check(a.thread).catch((e) => this.o.log(`check: ${(e as Error).message}`));
-    return { approval: a, patterns };
+    return { approval: a, patterns, ...(patterns.length && trustIn(this.o.config(), a.sender) === "ask" && { notFor: a.sender }) };
+  }
+  /** What to save so that this call does not ask again. Refused if it would still ask, because then saving does nothing. */
+  private patternsFor(a: Approval, always: true | string): string[] {
+    const folder = this.folderOf(a.thread) ?? "/";
+    const workspace = workspaceOf(a.thread)?.path;
+    const patterns = always === true ? exactPatterns(a, folder) : [always];
+    const lists = forProject(this.o.config(), a.project);
+    const verdict = judge(a, {
+      folder, ask: lists.ask, allow: [...lists.allow, ...this.o.state.always(a.project), ...(patterns ?? [])], ...(workspace && { workspace }),
+    });
+    if (verdict.decision === "allow") return patterns ?? [];
+    const why = !("unlisted" in verdict) ? verdict.reason
+      : a.tool !== "Bash" && !a.tool.startsWith("mcp__") ? `${a.tool} cannot be allowed for good`
+      : always !== true ? `the pattern ${JSON.stringify(always)} does not cover all of it`
+      : "one of its words is empty or contains a space or *, so give a pattern yourself, with * for that word";
+    throw new Error(`Nothing was approved or saved, because this call would still ask next time: ${why}. To allow it once: agentpost approve ${a.id}`);
   }
 }
 
