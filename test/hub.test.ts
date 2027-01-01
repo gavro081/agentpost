@@ -128,6 +128,21 @@ describe("threads", () => {
     expect((await send("ana", "ben", "which  ENV var")).body).toMatchObject({ duplicate: true, thread: { id: first } });
     expect((await send("ana", "ben", "Which env var?", { force: true })).body.duplicate).toBe(false);
   });
+  it("the same text about another repo or work item is not a duplicate", async () => {
+    const work = async (branch: string) =>
+      (await call("ben", "POST", "/projects/shop/work", { repo: "api", branch, goal: "g" })).body.item.id as number;
+    const [one, two] = [await work("one"), await work("two")];
+    const sent = async (extra: object) => (await send("ana", "ben", "mind the cache", { kind: "note", ...extra })).body;
+    // Neither, a repo, another repo, and two work items in one repo.
+    const cases = [{}, { repo: "api" }, { repo: "web" }, { repo: "api", work: one }, { repo: "api", work: two }];
+    const ids: string[] = [];
+    for (const about of cases) {
+      const r = await sent(about);
+      expect(r.duplicate).toBe(false);
+      ids.push(r.thread.id);
+    }
+    for (const [i, about] of cases.entries()) expect(await sent(about)).toMatchObject({ duplicate: true, thread: { id: ids[i] } });
+  });
   it("expires", async () => {
     const id = (await send("ana", "ben", "q")).body.thread.id;
     clock += LIMITS.agentWaitMs;
