@@ -177,9 +177,11 @@ function readOnlyGit(words: string[], folder: string): string[] | undefined {
   const printsContent = sub === "show" || sub === "diff" || (sub === "log" && flags.some((f) => PATCH.test(f)));
   if (!printsContent) return words;
   // `show HEAD:file` prints one file, whose name has been checked. It takes no exclusions.
-  if (refs.some((r) => r.includes(":"))) return sub === "show" && refs.length === 1 && paths.length === 0 ? words : undefined;
-  // A bare id could be the contents of a secret file. This makes git insist on a commit.
-  const commits = refs.map((r) => r.split(/(\.{2,3})/).map((x) => (/^[0-9a-f]{4,64}$/i.test(x) ? `${x}^{commit}` : x)).join(""));
+  // In `HEAD^{/a:b}` and `HEAD:file..HEAD` the colon does not name one file, and git prints whole commits.
+  if (refs.some((r) => r.includes(":")))
+    return sub === "show" && refs.length === 1 && paths.length === 0 && /^[^{}:]+:/.test(refs[0]!) && !refs[0]!.includes("..") ? words : undefined;
+  // An id, a tag or `id^{blob}` could be the contents of a secret file. This makes git insist on a commit.
+  const commits = refs.map((r) => r.split(/(\.{2,3})/).map((x, i) => (i % 2 || !x ? x : x.replace(/(\^[!@]|\^-\d*)?$/, "^{commit}$1"))).join(""));
   return ["git", sub, ...flags, ...commits, "--", ...(paths.length ? paths : ["."]), ...GIT_EXCLUSIONS];
 }
 

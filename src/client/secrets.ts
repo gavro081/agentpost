@@ -19,14 +19,14 @@ export function looksSecretPath(path: string): boolean {
 const SECRET_GLOBS = [
   ".env*", "*.env", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.kdbx", "*.ppk",
   "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", ".npmrc", ".yarnrc.yml", ".netrc", ".pgpass", ".my.cnf", ".git-credentials",
-  ".htpasswd", ".dockercfg", ".pypirc", ".vault*", "*[cC]redential", "*[cC]redentials", "*[cC]redential[-_.]*", "*[cC]redentials[-_.]*",
-  "*[sS]ecret", "*[sS]ecrets", "*[sS]ecret[-_.]*", "*[sS]ecrets[-_.]*", "auth.json", "auths.json", "token.json", "tokens.json",
+  ".htpasswd", ".dockercfg", ".pypirc", ".vault*", "*credential", "*credentials", "*credential[-_.]*", "*credentials[-_.]*",
+  "*secret", "*secrets", "*secret[-_.]*", "*secrets[-_.]*", "auth.json", "auths.json", "token.json", "tokens.json",
   "kubeconfig*", "*.tfvars", "*.tfvars.json", "*.tfstate", "*.tfstate.backup",
   "*service-account*.json", "*service_account*.json", "*serviceaccount*.json", ".git/config*",
-  ...[".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", "[sS]ecret", "[sS]ecrets", "[cC]redential", "[cC]redentials"].map((d) => `${d}/**`),
+  ...[".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", "secret", "secrets", "credential", "credentials"].map((d) => `${d}/**`),
 ].map((g) => `**/${g}`);
-/** For ripgrep, and for git. */
-export const SEARCH_EXCLUSIONS = SECRET_GLOBS.map((g) => `!${g}`);
+/** For ripgrep, which has no way to ignore case in a single glob, and for git. */
+export const SEARCH_EXCLUSIONS = SECRET_GLOBS.map((g) => `!${g.replace(/[a-z]/g, (c) => `[${c}${c.toUpperCase()}]`)}`);
 export const GIT_EXCLUSIONS = SECRET_GLOBS.map((g) => `:(exclude,icase,glob)${g}`);
 
 const SECRET_TEXT: [string, RegExp][] = [

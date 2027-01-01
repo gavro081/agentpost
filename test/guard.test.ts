@@ -1,10 +1,10 @@
 import { execFileSync, execSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, matchesGlob } from "node:path";
 import { describe, expect, it } from "vitest";
 import { exactPatterns, judge, matches, splitCommand } from "../src/client/guard.ts";
-import { findSecret, looksSecretPath } from "../src/client/secrets.ts";
+import { SEARCH_EXCLUSIONS, findSecret, looksSecretPath } from "../src/client/secrets.ts";
 
 // On macOS the temporary folder is itself behind a link.
 const root = realpathSync(mkdtempSync(join(tmpdir(), "agentpost-guard-")));
@@ -70,6 +70,10 @@ describe("commands", () => {
       expect(output(c), c).not.toContain("SECRETVALUE");
       expect(output(c), c).toContain("+code");
     }
+    git("tag", "-f", "blobtag", blob);
+    for (const c of ["git show 'HEAD^!'", "git show 'HEAD^{commit}'", "git show 'HEAD@{0}'"]) expect(output(c), c).toContain("+code");
+    for (const c of [`git show '${blob}^{blob}'`, `git show '${blob}^{}'`, `git show '${blob}^{object}'`, `git show '${blob}^!'`, "git show blobtag", "git log -p blobtag", `git diff blobtag '${blob}^{blob}'`, "git show 'HEAD^{/a:b}'", "git show 'HEAD^{/all|a:b}'", "git show HEAD:src/a.ts..HEAD", "git show 'HEAD@{2020-01-01 10:00:00}'"])
+      expect(output(c), c).not.toContain("SECRETVALUE");
     for (const c of [`git show ${blob}`, `git diff ${blob} ${blob}`, `git diff ${commit}..${blob}`, "git diff", "git show HEAD -- '.e?v'", "git show HEAD:secrets"])
       expect(output(c), c).not.toContain("SECRETVALUE");
     expect(output("git show HEAD:src/a.ts")).toBe("code\n");
@@ -134,12 +138,20 @@ describe("files", () => {
   });
   it("searches always skip secret files, whatever glob is asked for", () => {
     const v = judge({ tool: "Grep", input: { pattern: "KEY", glob: ".env*" } }, rules);
-    expect(v).toMatchObject({ decision: "allow", updatedInput: { pattern: "KEY", glob: expect.stringMatching(/^\.env\* !\*\*\/\.env\* /) } });
+    expect(v).toMatchObject({ decision: "allow", updatedInput: { pattern: "KEY", glob: expect.stringMatching(/^\.env\* !\*\*\/\.\[eE\]\[nN\]\[vV\]\* /) } });
     expect(decide("Grep", { pattern: "x", path: ".env" })).toBe("ask");
     for (const path of ["/etc", " /etc", "~", "~/.config"]) expect(decide("Grep", { pattern: "x", path }), path).toBe("ask");
     expect(judge({ tool: "Grep", input: { pattern: "x", path: " src" } }, rules)).toMatchObject({ updatedInput: { path: join(folder, "src") } });
     expect(decide("Glob", { pattern: "../**" })).toBe("redirect");
     expect(decide("Glob", { pattern: "**/*.ts" })).toBe("allow");
+  });
+  it("the exclusions ignore case", () => {
+    const skipped = (path: string) => SEARCH_EXCLUSIONS.some((g) => matchesGlob(path, g.slice(1)));
+    for (const p of [".env", ".ENV", "a/.Env.local", "PROD_SECRETS.yml", "a/SERVER.PEM", "ID_RSA", "Credentials.JSON", "SECRETS/a.txt", "x/.AWS/config", "My-Service-Account-1.json"]) {
+      expect(skipped(p), p).toBe(true);
+      expect(looksSecretPath(p), p).toBe(true);
+    }
+    for (const p of ["src/a.ts", "ENVIRONMENT.md", "src/Secretary.ts"]) expect(skipped(p), p).toBe(false);
   });
   it("asks for anything unknown", () => {
     expect(decide("Write", { file_path: "a" })).toBe("ask");
