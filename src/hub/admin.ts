@@ -100,13 +100,28 @@ export class Admin {
         this.store.run("DELETE FROM web_access WHERE account = ?", id);
       }
       const devices = this.store.all("SELECT id FROM devices WHERE account = ? AND name = coalesce(?, name)", id, device ?? null);
-      for (const d of devices) {
-        // Web pages opened from it end as well. Older ones do not say where they were opened.
-        this.store.run("DELETE FROM web_access WHERE account = ? AND coalesce(device, ?) = ?", id, d.id, d.id);
-        for (const table of ["profiles", "shared_names", "seen_on"]) this.store.run(`DELETE FROM ${table} WHERE device = ?`, d.id);
-        this.store.run("DELETE FROM devices WHERE id = ?", d.id);
-      }
+      for (const d of devices) this.dropDevice(id, d.id);
       return devices.length;
+    });
+  }
+  private dropDevice(account: number, device: number) {
+    // Web pages opened from it end as well. Older ones do not say where they were opened.
+    this.store.run("DELETE FROM web_access WHERE account = ? AND coalesce(device, ?) = ?", account, device, device);
+    // Another device may take over its turns at once.
+    this.store.run("UPDATE threads SET claim_device = NULL, claim_until = 0, activity = 'idle' WHERE claim_device = ?", device);
+    for (const table of ["profiles", "shared_names", "seen_on"]) this.store.run(`DELETE FROM ${table} WHERE device = ?`, device);
+    this.store.run("DELETE FROM devices WHERE id = ?", device);
+  }
+  /** A device signs itself out. `successor` is the same machine, signed in again to the same account: it continues what this one had. */
+  signOut(device: number, successor?: number) {
+    this.store.transaction(() => {
+      if (successor !== undefined && successor !== device) {
+        this.store.run("UPDATE threads SET claim_device = ? WHERE claim_device = ?", successor, device);
+        this.store.run("UPDATE transfers SET receiver_device = ? WHERE receiver_device = ?", successor, device);
+        for (const table of ["profiles", "shared_names", "seen_on", "collected"])
+          this.store.run(`UPDATE OR IGNORE ${table} SET device = ? WHERE device = ?`, successor, device);
+      }
+      this.dropDevice(this.store.one("SELECT account FROM devices WHERE id = ?", device)!.account, device);
     });
   }
   list() {

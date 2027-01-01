@@ -1,7 +1,7 @@
 // Personal settings: ~/.agentpost/config.toml, with overrides per project.
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { execFileSync } from "node:child_process";
 import { parse, stringify } from "smol-toml";
 import { z } from "zod";
@@ -141,16 +141,41 @@ export const trustIn = (config: Config, person: string) =>
 
 const expand = (p: string) => resolve(p.replace(/^~(?=$|\/)/, homedir()));
 
-/** Adds a folder to a project while leaving the rest of the file, comments included, as it is. */
+/** Without links, also when it no longer exists. */
+const real = (path: string): string => {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path === dirname(path) ? path : join(real(dirname(path)), basename(path));
+  }
+};
+
+/** Adding one twice changes nothing. */
 export function addFolder(project: string, folder: string) {
-  const file = paths().config;
-  const text = existsSync(file) ? readFileSync(file, "utf8") : "";
   const path = realpathSync(folder);
   // A second table for the same project would make the settings invalid.
   project = tableOf(loadConfig(), project) ?? project;
+  const folders = loadConfig().projects[project]?.folders ?? [];
+  if (!folders.map(expand).includes(path)) setFolders(project, [...folders, path], `Add ${path} to`);
+}
+/** Returns the projects that had it. The folder itself may be gone. */
+export function removeFolder(folder: string, project?: string): string[] {
+  const path = real(resolve(folder));
+  const same = (f: string) => real(expand(f)) === path;
+  const found = Object.entries(loadConfig().projects).filter(([name, p]) =>
+    (project === undefined || name.toLowerCase() === project.toLowerCase()) && p.folders.some(same));
+  for (const [name, { folders }] of found) setFolders(name, folders.filter((f) => !same(f)), `Remove ${path} from`);
+  return found.map(([name]) => name);
+}
+
+/** One line of text values. What is before and after them stays. */
+const FOLDERS = /^(\s*folders\s*=\s*)\[\s*(?:(?:"(?:[^"\\]|\\.)*"|'[^']*')\s*,?\s*)*\](\s*(?:#.*)?)$/;
+/** Leaves the rest of the file, comments included, as it is. `what` begins the advice for when that is not possible. */
+function setFolders(project: string, folders: string[], what: string) {
+  const file = paths().config;
+  const text = readText();
   const current = loadConfig().projects[project];
-  if (current?.folders.map(expand).includes(path)) return;
-  const folders = [...(current?.folders ?? []), path];
+  const byHand = `${what} the folders of ${project} in ${file} by hand`;
   const line = stringify({ folders }).trim();
   const header = `[projects.${/^[\w-]+$/.test(project) ? project : JSON.stringify(project)}]`;
   let next: string;
@@ -158,16 +183,17 @@ export function addFolder(project: string, folder: string) {
   else {
     const lines = text.split("\n");
     const at = lines.findIndex((l) => l.trim() === header);
-    if (at < 0) throw new Error(`Add ${path} to the folders of ${project} in ${file} by hand; its layout is unusual.`);
-    const existing = lines.findIndex((l, i) => i > at && /^\s*folders\s*=\s*\[.*\]\s*$/.test(l));
+    if (at < 0) throw new Error(`${byHand}; its layout is unusual.`);
+    const existing = lines.findIndex((l, i) => i > at && FOLDERS.test(l));
     const nextTable = lines.findIndex((l, i) => i > at && /^\s*\[/.test(l));
-    if (existing > 0 && (nextTable < 0 || existing < nextTable)) lines[existing] = line;
+    if (existing > 0 && (nextTable < 0 || existing < nextTable))
+      lines[existing] = lines[existing]!.replace(FOLDERS, (_, before, after) => before + line.slice(line.indexOf("[")) + after);
     else if (current.folders.length === 0) lines.splice(at + 1, 0, line);
-    else throw new Error(`Add ${path} to the folders of ${project} in ${file} by hand; its layout is unusual.`);
+    else throw new Error(`${byHand}; its layout is unusual.`);
     next = lines.join("\n");
   }
   const check = Config.parse(parse(next)).projects[project]?.folders;
-  if (JSON.stringify(check) !== JSON.stringify(folders)) throw new Error(`Could not edit ${file} safely. Add ${path} by hand.`);
+  if (JSON.stringify(check) !== JSON.stringify(folders)) throw new Error(`The settings could not be changed safely. ${byHand}.`);
   ensureHome();
   writeFileSync(file, next, { mode: 0o600 });
 }

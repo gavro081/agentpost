@@ -1,6 +1,6 @@
 // The client program: listens to the hub, starts responders, applies the guard and serves the local tools.
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { ProfileBody, type Availability, type Me, type MoveInput, type SendInput, type Thread, type ThreadSummary } from "../shared/api.ts";
@@ -179,7 +179,7 @@ export class Daemon {
       } catch (e) {
         if (!this.stopping.signal.aborted) this.o.log(`connection: ${(e as Error).message}`);
         if (e instanceof HubRefusal && e.status === 401) {
-          this.tellOnce("signed-out", "Signed out", "The hub no longer accepts this device. Run: agentpost login");
+          this.tellOnce("signed-out", "Signed out", e.message);
           wait = 5 * 60_000;
         }
       }
@@ -1258,6 +1258,8 @@ export class Daemon {
       files,
       problems: [...this.problems.values()],
       me, connected: this.connected, threads: threads.flat(), approvals: this.o.state.pending(),
+      folders: Object.keys(this.o.config().projects).flatMap((project) =>
+        forProject(this.o.config(), project).folders.map((folder) => ({ project, folder, missing: !existsSync(folder) }))),
       runsToday: this.o.state.runsSince(midnight), runsPerDay: this.o.config().runs_per_day,
     };
   }
