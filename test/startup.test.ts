@@ -2,12 +2,14 @@
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { saveCredentials } from "../src/client/config.ts";
-import { callDaemon } from "../src/client/local.ts";
+import { callDaemon, serveLocal } from "../src/client/local.ts";
 import { cliCommand } from "../src/client/self.ts";
 import { plistText, unitText } from "../src/client/service.ts";
 import { saveSlack } from "../src/client/slack.ts";
+import { State } from "../src/client/state.ts";
 import { admin, root, url, useHub } from "./support.ts";
 
 useHub();
@@ -82,6 +84,59 @@ it("a second client ends at once and without an error, also with Slack", async (
   expect((await cli(["status"])).code).toBe(0);
   expect(await cli(["start"])).toMatchObject({ code: 0, err: "The agentpost client is already running.\n" });
   expect(await running()).toBe(true);
+}, 30_000);
+it("only one of several clients that start at once after a crash stays, and the system frees its place", async () => {
+  signIn();
+  const [command, ...args] = cliCommand("start");
+  for (let round = 0; round < 4; round++) {
+    // From the second round on, the killed one has left its socket and its lock file behind.
+    expect(existsSync(join(root, "home", "daemon.sock"))).toBe(round > 0);
+    const ended: object[] = [];
+    const clients = Array.from({ length: 6 }, () => {
+      const child = spawn(command!, args, { env, cwd: root, stdio: ["ignore", "ignore", "pipe"] });
+      let err = "";
+      child.stderr.on("data", (d) => (err += d));
+      return { child, end: new Promise<void>((r) => child.on("close", (code) => r(void ended.push({ code, err })))) };
+    });
+    try {
+      await vi.waitFor(() => expect(ended).toHaveLength(5), { timeout: 10_000 });
+      expect(ended).toEqual(Array(5).fill({ code: 0, err: "The agentpost client is already running.\n" }));
+      expect(await running()).toBe(true);
+    } finally {
+      for (const c of clients) c.child.kill("SIGKILL");
+      await Promise.all(clients.map((c) => c.end));
+    }
+  }
+}, 50_000);
+it("leaves a client from before the lock alone, and does not touch its state", async () => {
+  signIn();
+  const old = await serveLocal(async () => null);
+  try {
+    expect(await cli(["start"])).toMatchObject({ code: 0, err: "The agentpost client is already running.\n" });
+    expect(existsSync(join(root, "home", "state.sqlite"))).toBe(false);
+  } finally {
+    old.close();
+  }
+}, 30_000);
+it("leaves the state as it was when an update of it fails", () => {
+  const file = join(root, "state.sqlite");
+  const db = new DatabaseSync(file);
+  db.exec("CREATE TABLE notes (mine TEXT)"); // in the way of the third step
+  expect(() => new State(file)).toThrow("notes already exists");
+  expect(db.prepare("SELECT name FROM sqlite_schema").all()).toEqual([{ name: "notes" }]);
+  db.close();
+});
+it("shows a mistake in the settings at once, and does not start the client", async () => {
+  signIn();
+  const file = join(root, "home", "config.toml");
+  writeFileSync(file, '[projects.shop]\nfolders = []\n\n[projects.shop]\ncan_help_with = ["staging"]\n');
+  const r = await cli(["status"]);
+  expect(r.code).toBe(1);
+  expect(r.err).toContain(`${file} is not valid TOML`);
+  expect(r.err).toMatch(/^4: +\[projects\.shop\]/m);
+  expect(existsSync(join(root, "home", "daemon.log"))).toBe(false);
+  writeFileSync(file, "runs_per_day = 1\n");
+  expect((await cli(["status"])).code).toBe(0);
 }, 30_000);
 
 it.runIf(process.platform === "linux")("the service takes over from a running client, and stays stopped after a stop", async () => {

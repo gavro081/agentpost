@@ -2,7 +2,8 @@
 import { chmodSync, existsSync, openSync, unlinkSync } from "node:fs";
 import { createServer, request, type Server } from "node:http";
 import { spawn } from "node:child_process";
-import { ensureHome, loadCredentials, paths } from "./config.ts";
+import { DatabaseSync } from "node:sqlite";
+import { ensureHome, loadConfig, loadCredentials, paths } from "./config.ts";
 import { cliCommand } from "./self.ts";
 
 /** What a handler can know about the one who called. */
@@ -46,12 +47,41 @@ export function callDaemon<T = any>(method: string, params: object = {}, timeout
   });
 }
 
+/** One that does not answer in time counts as running too. */
+const answers = () => callDaemon("ping", {}, 2000).then(() => true, (e) => !(e instanceof NotRunning));
+
+/** Kept here, because the lock would end when this is garbage collected. */
+let lock: DatabaseSync | undefined;
+/**
+ * Makes this process the only client, until it ends. Call it before touching the socket or the state.
+ * The lock is an open transaction on an empty database: the system drops it however the process ends, and child
+ * processes do not get it. The file itself means nothing and stays.
+ */
+export async function claimClient() {
+  ensureHome();
+  lock = new DatabaseSync(paths().lock);
+  lock.exec("PRAGMA journal_mode = MEMORY"); // no journal file for a crash to leave behind
+  for (let i = 0; ; i++) {
+    try {
+      // Not EXCLUSIVE: with that, two can block each other and both lose.
+      lock.exec("BEGIN IMMEDIATE");
+      break;
+    } catch (e) {
+      if ((e as { errcode?: number }).errcode !== 5) throw e; // 5 is SQLITE_BUSY
+    }
+    // The other one may still be starting, or may be about to end. Then this one is needed.
+    if (i === 150 || (await answers())) throw new AlreadyRunning();
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  // Clients from before this lock only have the socket.
+  if (await answers()) throw new AlreadyRunning();
+}
+
 export async function serveLocal(handler: Handler): Promise<Server> {
   ensureHome();
   const { socket } = paths();
   if (existsSync(socket)) {
-    const alive = await callDaemon("ping", {}, 2000).then(() => true, (e) => !(e instanceof NotRunning));
-    if (alive) throw new AlreadyRunning();
+    if (await answers()) throw new AlreadyRunning();
     unlinkSync(socket);
   }
   const server = createServer((req, res) => {
@@ -90,7 +120,9 @@ const alive = () => callDaemon("ping", {}, 2000).then(() => true, (e) => { if (e
 /** Starts the client in the background if it is not running yet. */
 export async function ensureDaemon() {
   if (await alive()) return;
+  // Their mistakes are shown here, and not only in the log.
   loadCredentials();
+  loadConfig();
   const log = openSync(paths().log, "a", 0o600);
   const [command, ...args] = cliCommand("start");
   spawn(command!, args, { detached: true, stdio: ["ignore", log, log] }).unref();
