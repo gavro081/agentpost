@@ -88,7 +88,7 @@ export async function signOut(old: { hub: string; token: string }, next?: { hub:
   try {
     await new HubClient(old.hub, old.token).signOut(next?.hub === old.hub ? next.token : undefined);
   } catch (e) {
-    if (!(e instanceof HubRefusal)) return `the hub could not be reached (${(e as Error).message})`;
+    if (!(e instanceof HubRefusal)) return (e as Error).message.replace(/\.$/, "");
     if (e.code === "unauthorized") return;
     return e.status === 404 ? "the hub has an older version, which cannot do this" : e.message;
   }

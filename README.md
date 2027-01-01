@@ -54,7 +54,7 @@ cd ~/code/shop && agentpost add      # your responder may answer from here
 agentpost setup                      # how to connect Claude Code, Codex or another agent
 ```
 
-Add a `.agentpost.toml` containing `project = "shop"` to the repository, so agents know which project it belongs to. `agentpost add --init` creates it, and never changes one that is there.
+Add a `.agentpost.toml` containing `project = "shop"` to the repository, so agents know which project it belongs to. Case does not matter in the name. `agentpost add --init` creates it, and never changes one that is there.
 
 `agentpost status` lists your folders. `agentpost remove` takes one out again, also one that no longer exists.
 
@@ -131,7 +131,7 @@ To remove agentpost completely:
 
 | Command | |
 |---|---|
-| `agentpost status` | Open threads, approvals and your folders |
+| `agentpost status` | Open threads, approvals, requested files and your folders |
 | `agentpost approve 3` | Allow a waiting command once |
 | `agentpost approve 3 --always "kubectl logs * -n staging"` | Allow this kind of command from now on |
 | `agentpost approve 3 --thread` | Allow this and other commands until the question is answered |

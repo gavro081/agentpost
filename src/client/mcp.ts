@@ -115,7 +115,7 @@ export async function serveMcp() {
     server.registerTool("get_file", {
       description:
         "Get a file that is not in git, such as a local config, from a teammate's machine. Without `path` it lists the files teammates share. " +
-        "If you only know roughly what you need, send a question instead.",
+        "Some files are only sent after their owner approves. If you only know roughly what you need, send a question instead.",
       inputSchema: {
         from: z.string().optional().describe("Teammate's name"),
         path: z.string().optional().describe("Path as listed"),
@@ -130,7 +130,7 @@ export async function serveMcp() {
       }
       if (r.local) return reply(`Saved at ${r.local}. ${ON_ARRIVAL}`);
       if (r.state === "refused" || r.state === "expired") return reply(`Not sent: ${r.reason || r.state}`);
-      return reply(`${r.state === "asking" ? `${p.from} has to approve this first.` : `Waiting for ${p.from}'s machine.`} Carry on; you are told in a later turn when it arrives.`);
+      return reply(`${r.state === "asking" ? `${p.from} has to approve this first. Tell your user.` : `Waiting for ${p.from}'s machine. ${p.from} may also have to approve it.`} Carry on; you are told in a later turn when it arrives.`);
     });
 
   if (!run && features?.board !== false) {

@@ -110,7 +110,7 @@ it("signs in and out with a hub that cannot revoke, and says so", async () => {
   const r = await cli(["logout"]);
   expect(r).toMatchObject({ code: 0, err: "" });
   expect(r.out).toMatch(/^Signed out ana\. The client/);
-  expect(r.out).toMatch(/still accept the token.*could not be reached/);
+  expect(r.out).toMatch(/still accept the token.*Cannot reach the hub/);
   expect(existsSync(credentials())).toBe(false);
 }, 30_000);
 it("logout ends the device and the client, and keeps the rest", async () => {

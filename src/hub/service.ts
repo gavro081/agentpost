@@ -470,14 +470,14 @@ export class Hub {
       notify("file", id);
     });
   }
-  /** Transfers in which this person still has something to do. */
+  /** Transfers in which this person still has something to do, or waits for the owner. */
   openTransfers(c: Caller): Transfer[] {
     this.expireDue();
     return this.store
       .all(
         `SELECT t.id FROM transfers t JOIN memberships m ON m.project = t.project AND m.account = ?
-         WHERE (t.owner = ? AND t.state IN ('requested', 'asking')) OR (t.receiver = ? AND t.state = 'ready'
-           AND NOT EXISTS (SELECT 1 FROM collected k WHERE k.transfer = t.id AND k.device = ?)) ORDER BY t.created`,
+         WHERE (t.owner = ? AND t.state IN ('requested', 'asking')) OR (t.receiver = ? AND (t.state IN ('requested', 'asking') OR (t.state = 'ready'
+           AND NOT EXISTS (SELECT 1 FROM collected k WHERE k.transfer = t.id AND k.device = ?)))) ORDER BY t.created`,
         c.account, c.account, c.account, c.device)
       .map(({ id }) => this.transfer(c, id));
   }

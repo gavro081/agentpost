@@ -71,7 +71,13 @@ export const Config = z.strictObject({
   approvals: Approvals.prefault({}),
   /** ask: nothing starts for this person without your OK. never: always declined. */
   trust: z.record(z.string(), Trust).default({}),
-  projects: z.record(z.string(), ProjectConfig).default({}),
+  projects: z.record(z.string(), ProjectConfig).default({}).superRefine((projects, ctx) => {
+    const names = Object.keys(projects);
+    for (const name of names) {
+      const first = names.find((n) => sameName(n, name))!;
+      if (first !== name) ctx.addIssue(`${JSON.stringify(first)} and ${JSON.stringify(name)} are the same project, because case is ignored. Join them into one.`);
+    }
+  }),
 });
 export type Config = z.output<typeof Config>;
 export type ResponderConfig = z.output<typeof Responder>;
@@ -104,8 +110,17 @@ export function configReader(): () => Config {
   };
 }
 
+/** Project names ignore case, as on the hub, which does so for ASCII letters only. */
+export function sameName(a: string, b: string): boolean {
+  const fold = (s: string) => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  return fold(a) === fold(b);
+}
+/** The name of the project's table in the settings, which may be spelled differently. */
+const tableOf = (config: Config, project: string) => Object.keys(config.projects).find((p) => sameName(p, project));
+
 export function forProject(config: Config, project: string) {
-  const p = config.projects[project];
+  const table = tableOf(config, project);
+  const p = table === undefined ? undefined : config.projects[table];
   const folders = (p?.folders ?? []).map(expand);
   return {
     folders,
@@ -138,6 +153,8 @@ const real = (path: string): string => {
 /** Adding one twice changes nothing. */
 export function addFolder(project: string, folder: string) {
   const path = realpathSync(folder);
+  // A second table for the same project would make the settings invalid.
+  project = tableOf(loadConfig(), project) ?? project;
   const folders = loadConfig().projects[project]?.folders ?? [];
   if (!folders.map(expand).includes(path)) setFolders(project, [...folders, path], `Add ${path} to`);
 }
@@ -217,14 +234,17 @@ export function repoName(folder: string): string {
 export const sameRepo = (folder: string, repo: string) => repoName(folder).toLowerCase() === repo.toLowerCase();
 
 /** From `.agentpost.toml` in the folder or above it, or else from the added folders. */
-export function projectOf(cwd: string, config: Config): string | undefined {
+export const projectOf = (cwd: string, config: Config): string | undefined => projectSource(cwd, config)?.project;
+/** Also says which file the name comes from. */
+export function projectSource(cwd: string, config: Config): { project: string; file: string } | undefined {
   for (let dir = resolve(cwd); ; dir = dirname(dir)) {
     const file = join(dir, ".agentpost.toml");
     if (existsSync(file)) {
       const { project } = z.object({ project: z.string() }).parse(parse(readFileSync(file, "utf8")));
-      return project;
+      return { project, file };
     }
     if (dir === dirname(dir)) break;
   }
-  return Object.keys(config.projects).find((p) => forProject(config, p).folders.some((f) => inside(f, resolve(cwd))));
+  const project = Object.keys(config.projects).find((p) => forProject(config, p).folders.some((f) => inside(f, resolve(cwd))));
+  return project === undefined ? undefined : { project, file: paths().config };
 }
